@@ -1,0 +1,14 @@
+# Configuração do Railway. O site e o servidor são o mesmo processo (main.py).
+
+[build]
+builder = "RAILPACK"
+
+[deploy]
+startCommand = "python main.py"
+healthcheckPath = "/healthz"
+healthcheckTimeout = 60
+restartPolicyType = "ON_FAILURE"
+restartPolicyMaxRetries = 10
+# Filas e mesas ficam na memória: com mais de uma instância, os jogadores
+# cairiam em servidores diferentes e não se encontrariam.
+numReplicas = 1
