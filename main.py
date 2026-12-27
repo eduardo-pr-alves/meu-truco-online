@@ -764,16 +764,19 @@ CSS = r"""
   --red: #c42d1e; --red-dark: #84190f; --blue: #1b5c94; --blue-dark: #0f3a61;
   --light: #f3dc9b; --dark: #2c7466; --p: 4px;
   --board: min(100vw - 32px, 100dvh - 246px);
+  --sides: env(safe-area-inset-left) - env(safe-area-inset-right); --ends: env(safe-area-inset-top) - env(safe-area-inset-bottom);
+  --safe: env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left);
 }
 * { box-sizing: border-box; margin: 0; }
 [hidden] { display: none !important; }
-html { height: 100%; font-size: clamp(20px, 1.25vh + 11px, 30px); }
+html { height: 100%; overscroll-behavior: none; -webkit-text-size-adjust: 100%; text-size-adjust: 100%; font-size: clamp(20px, 1.25vh + 11px, 30px); }
 body {
-  height: 100%; font: 1rem/1.25 Pixel, "Courier New", monospace; color: var(--paper); overflow: hidden;
+  position: fixed; inset: 0; font: 1rem/1.25 Pixel, "Courier New", monospace; color: var(--paper); overflow: hidden;
   background: var(--floor) url("@TILE@") 0 0 / 96px 96px; -webkit-font-smoothing: none;
 }
 button, input { font: inherit; color: inherit; border: 0; border-radius: 0; }
-button { cursor: pointer; }
+button { cursor: pointer; touch-action: manipulation; }
+button, .board, .strip { -webkit-tap-highlight-color: transparent; -webkit-user-select: none; user-select: none; }
 button:focus-visible, input:focus-visible { outline: var(--p) solid #fff; outline-offset: var(--p); }
 h1, h2, b, strong { font-weight: 400; }
 
@@ -786,7 +789,7 @@ h1, h2, b, strong { font-weight: 400; }
 }
 .btn { min-height: 48px; padding: 6px 20px 10px; font-size: 1.25rem; background: var(--paper); color: var(--ink);
   --shade: var(--paper-dark); box-shadow: var(--frame), inset 0 calc(var(--p) * -1) var(--shade); }
-.btn:hover:enabled, .mode:hover:enabled { filter: brightness(1.08); }
+@media (hover: hover) { .btn:hover:enabled, .mode:hover:enabled { filter: brightness(1.08); } }
 .btn:active:enabled { padding: 10px 20px 6px; box-shadow: var(--frame), inset 0 var(--p) var(--shade); }
 .btn.hot { background: var(--red); color: #fff; --shade: var(--red-dark); }
 .btn:disabled { opacity: .5; cursor: default; }
@@ -832,7 +835,7 @@ h1 { font-size: clamp(5.6rem, 32vw, 10.4rem); line-height: .72; margin: 0 0 1.4r
 .lesson .done { color: #1d6b34; }
 
 /* partida */
-#game { height: 100dvh; display: grid; justify-content: center; justify-items: center; align-content: center;
+#game { height: 100dvh; overflow: clip; display: grid; justify-content: center; justify-items: center; align-content: center;
   gap: 20px; grid-template-columns: var(--board); }
 .strip { width: 100%; display: flex; align-items: center; gap: 10px; min-height: 58px; padding: 4px 12px 6px; background: var(--ink); }
 .strip.turn { background: var(--blue); }
@@ -841,7 +844,7 @@ h1 { font-size: clamp(5.6rem, 32vw, 10.4rem); line-height: .72; margin: 0 0 1.4r
 .who b { display: block; font-size: 1.5rem; line-height: 1; white-space: nowrap; }
 .who small { font-size: 1.1rem; margin-left: 10px; opacity: .8; }
 .who.off b { text-decoration: line-through; }
-.eaten { display: flex; align-items: center; height: 20px; margin-top: 2px; }
+.eaten { white-space: nowrap; display: flex; align-items: center; height: 20px; margin-top: 2px; }
 .eaten svg { width: 18px; margin-right: -7px; }
 .eaten span { margin-left: 13px; }
 .clock { font-size: 2.5rem; line-height: 1; min-width: 1.2em; text-align: right; color: var(--enamel); }
@@ -862,23 +865,25 @@ h1 { font-size: clamp(5.6rem, 32vw, 10.4rem); line-height: .72; margin: 0 0 1.4r
 .sq.picked svg { top: 2%; }
 .sq.goal::after { content: ""; position: absolute; inset: 34%; background: var(--enamel);
   box-shadow: 0 0 0 max(2px, calc(var(--board) / 200)) var(--ink); }
-.sq.goal:hover::after { inset: 26%; }
+@media (hover: hover) { .sq.goal:hover::after { inset: 26%; } }
 .sq.eaten-now svg { opacity: .35; }
 .sq:focus-visible { outline-offset: -4px; z-index: 2; }
 .sq.moving { z-index: 4; }
 
 /* chat */
-#chat { position: fixed; left: 16px; bottom: 16px; z-index: 10; color: var(--ink); }
-#chat-open { position: relative; }
+#chat { position: relative; z-index: 10; color: var(--ink); }
+#chat-open { position: fixed; left: 16px; bottom: 16px; }
+#chat-open.open { visibility: hidden; }
 #unread { position: absolute; top: -12px; right: -12px; min-width: 26px; height: 26px; padding: 0 6px; background: var(--red); color: #fff;
   font-size: 1.1rem; line-height: 24px; }
-#chat-box { width: min(350px, calc(100vw - 32px)); height: min(420px, 60dvh); display: flex; flex-direction: column; background: var(--paper); }
+#chat-box { position: fixed; left: 16px; bottom: 16px; width: min(350px, calc(100vw - 32px)); height: min(420px, 60dvh); display: flex; flex-direction: column; background: var(--paper); }
 .chat-top { display: flex; align-items: center; background: var(--ink); color: var(--paper); padding-left: 14px; font-size: 1.15rem; }
 #chat-close { min-height: 48px; margin-left: auto; padding: 0 16px 4px; background: none; }
 #log { flex: 1; overflow-y: auto; padding: 10px 14px; font-size: 1.05rem; line-height: 1.15; }
 #log p { overflow-wrap: anywhere; margin-bottom: 6px; }
 #log button { padding: 0; background: none; color: var(--red); text-decoration: underline; }
 #log b { color: var(--blue); }
+@media (pointer: coarse) { #log button { padding: 8px 4px 8px 0; margin: -6px 0; } }
 #log .empty { color: var(--soft); }
 #chat form { display: flex; align-items: center; gap: 8px; padding: 10px; border-top: var(--p) solid var(--paper-dark); }
 #chat input { flex: 1; min-width: 0; height: 44px; padding: 0 10px 3px; border: 3px solid var(--ink); background: #fff; }
@@ -890,35 +895,111 @@ h1 { font-size: clamp(5.6rem, 32vw, 10.4rem); line-height: .72; margin: 0 0 1.4r
 #over h2 { font-size: 3.4rem; line-height: .9; color: var(--red); }
 #over p { margin: 1rem 0 1.3rem; font-size: 1.25rem; }
 #over .btn { margin: 8px; }
-#toast { position: fixed; z-index: 30; top: 90px; left: 50%; transform: translateX(-50%); width: max-content; max-width: 88vw;
-  background: var(--ink); color: var(--paper); --line: var(--enamel); padding: 8px 20px 12px; font-size: 1.15rem; }
+#toast { position: fixed; z-index: 30; top: calc(12px + env(safe-area-inset-top)); left: 50%; transform: translateX(-50%); width: max-content; max-width: 88vw;
+  background: var(--ink); color: var(--paper); --line: var(--enamel); padding: 8px 20px 12px; font-size: 1.15rem;
+  overflow: hidden; overflow-wrap: anywhere; max-height: 6.2rem; }
 
 @media (min-width: 1000px) {
   #menu .panel { width: min(1160px, 100%); display: grid; grid-template-columns: 1.1fr 1fr; gap: 72px; align-items: center; }
-  #chat-box { width: clamp(230px, calc((100vw - var(--board)) / 2 - 56px), 400px); }
+  #chat-box { width: clamp(210px, calc((100vw - var(--board)) / 2 - 56px), 400px); }
+}
+/* celular em pé e tablet: tabuleiro na largura toda, chat ao lado da sua barra */
+@media (max-width: 999px) {
+  :root { --board: min(100vw - 32px - var(--sides), 100dvh - 250px - var(--ends)); }
+  #game { --wide: max(var(--board), min(100vw - 32px - var(--sides), 340px)); padding: var(--safe);
+    grid-template: "rival rival" "board board" "status status" "chat me" / auto 1fr; width: 100%; gap: 18px 14px;
+    justify-content: center; }
+  #game > .strip, #status { width: var(--wide); }
+  #rival { grid-area: rival; } #board { grid-area: board; } #status { grid-area: status; }
+  #chat-open { position: relative; left: auto; bottom: auto; grid-area: chat; align-self: stretch; }
+  #game > #me { grid-area: me; width: 100%; }
+  #game { grid-template-columns: auto minmax(0, 1fr); width: var(--wide); margin: 0 auto; box-sizing: content-box; padding-left: 0; padding-right: 0; }
+  #game.solo > #me { grid-column: 1 / 3; }
+  #chat-box { position: fixed; left: 0; right: 0; bottom: var(--keyboard, 0px); width: auto; padding-bottom: env(safe-area-inset-bottom);
+    height: min(440px, calc(var(--view, 100dvh) * .7)); }
+  #chat-close { min-width: 90px; }
 }
 @media (max-width: 760px) {
-  :root { --p: 3px; }
-  .screen { padding: 22px 18px; }
-  h1 { font-size: 5.6rem; margin-bottom: 1.1rem; } .lead { font-size: 1.1rem; margin-bottom: 1rem; }
-  .modes { gap: 14px; } .mode { padding: 8px 14px 12px; font-size: 1rem; } .mode strong { font-size: 1.6rem; }
-  #game { gap: 16px; padding-bottom: 60px; --board: min(100vw - 32px, 100dvh - 280px); }
-  .lesson, .lesson.text { grid-template-columns: 1fr; padding: .9rem 1rem 1.1rem; --board: min(100vw - 92px, 38dvh); }
-  .lesson .board { margin: 8px auto 1.2rem; grid-row: auto; order: 1; } .lesson .feedback { order: 2; min-height: 7.6rem; } .lesson h2 { font-size: 2rem; } .lesson p { font-size: 1.1rem; }
-  .nav { gap: 13px; } .btn { padding-left: 15px; padding-right: 15px; }
-  #chat { left: 12px; bottom: 12px; }
+  :root { --p: 3px; --board: min(100vw - 26px - var(--sides), 100dvh - 186px - var(--ends)); }
+  .screen { padding: calc(18px + env(safe-area-inset-top)) calc(18px + env(safe-area-inset-right)) calc(18px + env(safe-area-inset-bottom)) calc(18px + env(safe-area-inset-left)); }
+  .hero { margin-bottom: 16px; } h1 { font-size: 5.6rem; margin-bottom: 1rem; }
+  .lead { font-size: 1.1rem; line-height: 1.15; margin-bottom: .7rem; } .note { margin: .7rem 0 1rem; line-height: 1.1; }
+  .modes { gap: 14px; } .mode { padding: 7px 14px 11px; font-size: 1rem; line-height: 1.1; } .mode strong { font-size: 1.6rem; }
+  .btn { padding-left: 15px; padding-right: 15px; }
+  #game { --wide: max(var(--board), min(100vw - 26px - var(--sides), 300px)); gap: 13px 12px; }
+  .strip { min-height: 48px; padding: 2px 10px 4px; gap: 9px; } .strip > svg { width: 32px; }
+  .who b { font-size: 1.3rem; } .eaten { font-size: .95rem; } .clock { font-size: 2.2rem; }
+  #status { font-size: 1.15rem; line-height: 1.1; min-height: 1.1em; }
+  #chat-open { min-height: 48px; padding: 2px 12px 6px; font-size: 1.15rem; }
+
+  /* tutorial: cabe na tela, e a resposta ocupa o lugar da explicação */
+  #tutorial { padding: 0; place-items: stretch; overflow: hidden; }
+  #tutorial .panel { height: 100dvh; display: flex; flex-direction: column; gap: 12px;
+    padding: calc(14px + env(safe-area-inset-top)) 14px calc(14px + env(safe-area-inset-bottom)); }
+  .steps { gap: 8px; margin: 0 var(--p); } .step { height: 9px; }
+  .lesson, .lesson.text { flex: 1; min-height: 0; overflow-y: auto; grid-template-columns: 1fr; grid-template-rows: auto auto; align-content: space-evenly;
+    padding: .6rem .8rem .8rem; --board: min(100vw - 80px, 100dvh - 336px); }
+  .lesson.text { align-content: start; }
+  .lesson h2 { font-size: 1.8rem; margin-bottom: .35rem; } .lesson p { font-size: 1.05rem; line-height: 1.12; margin-bottom: .45rem; }
+  .lesson .text-body { grid-area: 1 / 1; align-self: start; } .lesson .board { grid-area: 2 / 1; margin: 10px auto; }
+  .lesson .feedback { grid-area: 1 / 1; align-self: start; margin: 2.3rem var(--p) 0; min-height: 7.4rem; }
+  .lesson.solved .text-body p { visibility: hidden; } .lesson:not(.solved) .feedback { visibility: hidden; }
+  .lesson .btn { min-height: 44px; font-size: 1.1rem; }
+  .nav { margin: 0 var(--p) var(--p); gap: 13px; flex-wrap: nowrap; } #tutorial .nav .btn { flex: 1 1 auto; }
 }
-@media (max-height: 560px) and (min-aspect-ratio: 4/3) {
-  :root { --p: 3px; --board: calc(100dvh - 36px); } .hero { display: none; }
-  #menu .panel { width: 100%; display: grid; grid-template-columns: 1fr 1.1fr; gap: 36px; align-items: center; }
-  h1 { font-size: 5.8rem; } .lead { font-size: 1.1rem; } .note { margin: .8rem 0 0; }
-  .modes { gap: 14px; } .mode { padding: 4px 14px 8px; font-size: 1rem; } .mode strong { font-size: 1.5rem; }
-  #game { padding: 0; --board: calc(100dvh - 36px); grid-template: auto auto auto / var(--board) minmax(200px, 300px); gap: 14px 24px; }
-  #game .board { grid-row: 1 / 4; }
-  .lesson, .lesson.text { grid-template-columns: auto 1fr; --board: 62dvh; } .lesson .board { grid-row: 1 / 3; order: 0; margin: 8px; }
-  .who small { display: none; }
+@media (max-width: 999px) and (max-height: 600px) {
+  html { font-size: 18px; }
+  h1 { font-size: 4.4rem; margin-bottom: .8rem; } #menu .hero { display: none; } .mode strong { font-size: 1.45rem; } .modes { gap: 12px; }
+}
+@media (max-width: 760px) and (max-height: 500px) {
+  html { font-size: 17px; }
+  :root { --board: min(100vw - 26px - var(--sides), 100dvh - 158px - var(--ends)); }
+  #menu .note { display: none; } .screen { padding: 12px 16px; } h1 { font-size: 4rem; } .lead { font-size: 1.05rem; }
+  .mode { padding: 4px 12px 8px; }
+  #game { gap: 10px; } .strip { min-height: 40px; padding: 0 8px 2px; } .strip > svg { width: 26px; } .eaten { height: 17px; margin-top: 0; }
+  #chat-open { min-height: 44px; } #me { min-height: 44px; }
+  #tutorial .panel { gap: 9px; padding: 10px; } .lesson, .lesson.text { --board: min(100vw - 80px, 100dvh - 260px); padding: .4rem .7rem .5rem; }
+  .lesson .board { margin: 7px auto; } .lesson h2 { font-size: 1.5rem; margin-bottom: .2rem; } .lesson p { margin-bottom: .3rem; }
+  .lesson .feedback { margin-top: 1.8rem; min-height: 0; } #tutorial .nav .btn { min-height: 44px; padding: 2px 12px 6px; font-size: 1.1rem; }
+}
+/* celular deitado: tabuleiro na altura toda, o resto ao lado */
+@media (max-height: 560px) and (min-aspect-ratio: 5/4) {
+  :root { --p: 3px; --board: calc(100dvh - 26px - var(--ends)); }
+  html { font-size: 18px; }
+  .hero { display: none; }
+  .screen { padding: 14px calc(20px + env(safe-area-inset-right)) 14px calc(20px + env(safe-area-inset-left)); }
+  #menu .panel { width: 100%; display: grid; grid-template-columns: 1fr 1.1fr; gap: 32px; align-items: center; }
+  h1 { font-size: clamp(4.4rem, 13vw, 6.4rem); margin-bottom: 1rem; } .lead { font-size: 1.1rem; margin-bottom: .6rem; } .note { margin: .5rem 0 0; }
+  .modes { gap: 13px; } .mode { padding: 5px 14px 9px; font-size: 1rem; } .mode strong { font-size: 1.5rem; }
+  .tag-big { font-size: 3.2rem; } .radar { margin: .8rem var(--p); height: 14px; } .nav { margin-top: .6rem; }
+  #game { width: auto; margin: 0; justify-content: center; align-content: center; gap: 13px 22px;
+    padding: calc(13px + env(safe-area-inset-top)) max(14px, env(safe-area-inset-right)) calc(13px + env(safe-area-inset-bottom)) max(14px, env(safe-area-inset-left)); box-sizing: border-box;
+    grid-template: "board rival" auto "board status" 1fr "board me" auto "board chat" auto / var(--board) minmax(0, 290px); }
+  #game > .strip, #game > #me, #status { width: 100%; } #status { align-self: center; }
+  #game.solo { grid-template: "board rival" auto "board status" 1fr "board me" auto / var(--board) minmax(0, 290px); }
+  #game.solo > #me { grid-column: auto; }
+  #toast { left: auto; right: 12px; transform: none; max-width: 46vw; }
+  .strip { min-height: 58px; } #chat-open { justify-self: start; min-height: 46px; }
+  #chat-box { left: auto; right: 0; width: min(400px, 100vw); height: min(440px, calc(var(--view, 100dvh) - 6px)); }
+
+  #tutorial { padding: 0; place-items: stretch; overflow: hidden; }
+  #tutorial .panel { width: 100%; height: 100dvh; display: flex; flex-direction: column; gap: 10px;
+    padding: 10px calc(12px + env(safe-area-inset-right)) calc(10px + env(safe-area-inset-bottom)) calc(12px + env(safe-area-inset-left)); }
+  .steps { margin: 0 var(--p); } .step { height: 8px; }
+  .lesson { flex: 1; min-height: 0; overflow-y: auto; grid-template: 1fr / auto 1fr; gap: 0 1.2rem; padding: .3rem .8rem; --board: calc(100dvh - 124px); align-content: center; }
+  .lesson.text { grid-template: auto / 1fr; }
+  .lesson .board { grid-area: 1 / 1; margin: 9px; } .lesson .text-body, .lesson .feedback { grid-area: 1 / 2; align-self: center; margin-top: 0; }
+  .lesson.text .text-body { grid-area: 1 / 1; }
+  .lesson.solved .text-body { visibility: hidden; } .lesson:not(.solved) .feedback { visibility: hidden; }
+  .lesson h2 { font-size: 1.6rem; margin-bottom: .3rem; } .lesson p { font-size: 1.05rem; line-height: 1.12; margin-bottom: .4rem; }
+  .nav { margin: 0 var(--p) var(--p); flex-wrap: nowrap; } #tutorial .nav .btn { min-height: 44px; padding: 2px 16px 6px; font-size: 1.1rem; }
+}
+@media (max-height: 560px) and (min-aspect-ratio: 5/4) and (max-width: 640px) {
+  #game { column-gap: 16px; } .strip { padding: 2px 8px 4px; gap: 7px; } .strip > svg { width: 24px; } .clock { font-size: 1.8rem; }
+  .eaten { font-size: .85rem; } #quit { font-size: .95rem; padding-left: 0; padding-right: 0; }
 }
 @media (max-width: 400px) { .who small { display: none; } }
+@media (max-height: 560px) { .who small { display: none; } }
 @media (prefers-reduced-motion: reduce) { .hero svg, .clock.hurry { animation: none; } }
 """
 
@@ -965,16 +1046,16 @@ BODY = r"""
   <div class="strip" id="rival"></div>
   <div class="board" id="board"></div>
   <p id="status" aria-live="polite"></p>
+  <button class="btn" id="chat-open">Chat<span id="unread" hidden></span></button>
   <div class="strip" id="me"></div>
 </main>
 
 <aside id="chat" hidden aria-label="Chat">
-  <button class="btn" id="chat-open">Chat<span id="unread" hidden></span></button>
   <div id="chat-box" hidden>
     <div class="chat-top"><span id="chat-title"></span><button id="chat-close" aria-label="Fechar chat">Fechar</button></div>
     <div id="log" role="log"></div>
     <form id="chat-form" autocomplete="off">
-      <input id="chat-text" maxlength="250" aria-label="Mensagem para o adversário" placeholder="Mensagem">
+      <input id="chat-text" maxlength="250" aria-label="Mensagem para o adversário" placeholder="Mensagem" enterkeyhint="send">
       <span id="count">250</span>
       <button class="btn">Enviar</button>
     </form>
@@ -999,7 +1080,7 @@ const LESSON_BOARDS = @LESSONS@;
 const BOT_WAIT = @BOT_WAIT@;
 
 let ws, screen = "menu", tag = "", st = null, retries = 0, stopped = false;
-let mode = "join", fillAt = null, endsAt = null, toastTimer, overTimer;
+let retryTimer, mode = "join", fillAt = null, endsAt = null, toastTimer, overTimer;
 let log = [], chatOpen = false, unread = 0, muted = false;
 
 function el(name, props, ...kids) {
@@ -1150,13 +1231,14 @@ function connect() {
   ws.onopen = () => ws.send(JSON.stringify({t: "hello", token: stored()}));
   ws.onmessage = event => receive(JSON.parse(event.data));
   ws.onclose = event => {
+    clearTimeout(retryTimer);
     if (event.code === 4001) {
       stopped = true; show("menu"); $("join").disabled = $("join-bot").disabled = true;
       toast("O jogo foi aberto em outra aba. Continue por lá.", 0); return;
     }
     if (stopped) return;
     if (screen === "queue" || screen === "game") toast("Conexão perdida. Reconectando…", 0);
-    setTimeout(connect, Math.min(5000, 500 * 2 ** retries++));
+    retryTimer = setTimeout(connect, Math.min(5000, 500 * 2 ** retries++));
   };
 }
 function receive(msg) {
@@ -1177,16 +1259,22 @@ function receive(msg) {
     if (screen === "queue") { fillAt = null; $("queue-text").textContent = "Partida encontrada!"; $("queue-bot").disabled = true; tickQueue(); }
     send({t: "ready"});
   } else if (msg.t === "state") {
+    if (screen === "menu" && msg.result) return;  // eco da própria desistência
     if (screen !== "game" || (st && st.result)) newGame();
     const first = !st;
     st = msg; endsAt = msg.left === null ? null : Date.now() + msg.left * 1000;
-    if (first) { $("chat").hidden = st.rival.bot; renderChat(); }
+    if (first) {
+      // Bot não conversa: sem chat, a barra do jogador ocupa a linha toda.
+      $("chat").hidden = $("chat-open").hidden = st.rival.bot;
+      $("game").classList.toggle("solo", st.rival.bot);
+      renderChat();
+    }
     update();
   } else if (msg.t === "chat") {
     if (muted && msg.tag !== tag) return;
     log.push(msg);
     if (log.length > 200) log.shift();
-    if (!chatOpen) unread++;
+    if (!chatOpen) { unread++; if (msg.tag !== tag) toast(`${msg.tag}: ${msg.text}`, 4000); }
     renderChat();
   } else if (msg.t === "error") {
     toast(msg.text);
@@ -1232,7 +1320,7 @@ function renderStrip(id, side, name, active) {
   $(id).replaceChildren(...[pieceArt(side),
     el("div", {className: "who" + (gone ? " off" : "")}, el("b", null, name, id === "me" && el("small", null, tag)),
       el("div", {className: "eaten", role: "img", "aria-label": `Capturou ${eaten}`},
-        ...Array.from({length: Math.min(eaten, 12)}, () => pieceArt(foe)), eaten ? el("span", null, eaten) : "Nenhuma captura")),
+        ...Array.from({length: Math.min(eaten, 12)}, () => pieceArt(foe)), eaten ? el("span", null, eaten) : "0 capturas")),
     id === "me" && !st.result && el("button", {className: "quit", id: "quit", onclick: quit}, "Desistir"),
     active && el("span", {className: "clock", id: "clock"})].filter(Boolean));
 }
@@ -1262,7 +1350,7 @@ function renderOver() {
 
 /* ---- chat ---- */
 function openChat(open) {
-  chatOpen = open; $("chat-box").hidden = !open; $("chat-open").hidden = open;
+  chatOpen = open; $("chat-box").hidden = !open; $("chat-open").classList.toggle("open", open);
   if (open) unread = 0;
   renderChat();
 }
@@ -1293,8 +1381,8 @@ const LESSONS = [
     "Capturar é obrigatório. Por isso só uma pedra pode jogar aqui: capture!"],
     done: "Boa! A pedra também pode capturar para trás."},
   {title: "Uma atrás da outra", board: "most", text: [
-    "Se depois de capturar dá para capturar de novo, você continua na mesma jogada.",
-    "Havendo opções, vale a que captura mais peças. Capture as duas, tocando em cada casa por onde a pedra passa ou direto no final."],
+    "Se depois de capturar dá para capturar de novo, a mesma pedra continua.",
+    "Vale sempre a jogada que captura mais peças. Capture as duas: toque casa por casa ou direto no final."],
     done: "Duas de uma vez!"},
   {title: "Virar dama", board: "crown", text: [
     "A pedra que termina a jogada na última linha vira dama e ganha uma coroa.",
@@ -1302,7 +1390,7 @@ const LESSONS = [
     done: "Coroada! Se a pedra só passa pela última linha no meio de uma captura, ela não vira dama."},
   {title: "A dama voa", board: "fly", text: [
     "A dama anda quantas casas quiser na diagonal, para a frente e para trás.",
-    "Ela também captura de longe e escolhe em qual casa livre atrás da peça vai parar, desde que siga a captura maior. Capture com a dama."],
+    "Ela captura de longe e para em qualquer casa livre atrás da peça. Capture com a dama."],
     done: "É a peça mais forte do jogo."},
   {title: "Fim da partida", text: [
     "Ganha quem capturar todas as peças do adversário ou deixar ele sem jogada.",
@@ -1320,8 +1408,8 @@ function renderLesson() {
   $("steps").setAttribute("aria-label", `Parte ${step + 1} de ${LESSONS.length}`);
   $("steps").replaceChildren(...LESSONS.map((_, i) => el("i", {className: "step" + (i <= step ? " on" : "")})));
   const button = (id, text, fn, hot) => el("button", {className: "btn" + (hot ? " hot" : ""), id, onclick: fn}, text);
-  $("lesson").className = "lesson" + (lesson.board ? "" : " text");
-  $("lesson").replaceChildren(...(lesson.board ? [practice.root] : []), el("div", null,
+  $("lesson").className = "lesson" + (lesson.board ? "" : " text") + (result ? " solved" : "");
+  $("lesson").replaceChildren(...(lesson.board ? [practice.root] : []), el("div", {className: "text-body"},
     el("h2", {id: "lesson-title", tabIndex: -1}, lesson.title), ...lesson.text.map(text => para(text))),
     el("div", {className: "feedback"}, el("p", {className: "done", role: "status"}, result ? lesson.done : ""),
       result && button("retry", "Tentar de novo", () => goTo(step))));
@@ -1334,7 +1422,7 @@ function renderLesson() {
     last ? button("train", "Jogar com bot", () => start("bot"), true)
       : button("next", "Continuar", () => goTo(step + 1), !!result),
     ...(step ? [button("back", "Voltar", () => goTo(step - 1))] : []),
-    button("leave", "Sair do tutorial", () => show("menu")));
+    button("leave", "Sair", () => show("menu")));
 }
 
 $("hero").append(...["w", "r", "W", "R", "w", "r"].map(pieceArt));
@@ -1344,7 +1432,10 @@ $("join-bot").onclick = $("queue-bot").onclick = () => start("bot");
 $("cancel").onclick = () => { send({t: "leave"}); show("menu"); };
 $("again").onclick = () => start(mode);
 $("to-menu").onclick = () => show("menu");
-$("chat-open").onclick = () => { openChat(true); $("chat-text").focus(); };
+$("chat-open").onclick = () => {
+  openChat(true); $("toast").hidden = true;
+  if (matchMedia("(hover: hover)").matches) $("chat-text").focus();  // no toque, não abre o teclado sozinho
+};
 $("chat-close").onclick = () => { openChat(false); $("chat-open").focus(); };
 $("chat-text").oninput = () => $("count").textContent = 250 - $("chat-text").value.length;
 $("chat-form").onsubmit = event => {
@@ -1352,6 +1443,22 @@ $("chat-form").onsubmit = event => {
   const text = $("chat-text").value.trim();
   if (text && send({t: "chat", text})) { $("chat-text").value = ""; $("count").textContent = 250; }
 };
+
+/* Celular: o teclado cobre a página sem avisar o CSS, então o chat sobe junto. */
+if (window.visualViewport) {
+  const fit = () => {
+    const view = window.visualViewport, root = document.documentElement.style;
+    root.setProperty("--view", view.height + "px");
+    root.setProperty("--keyboard", Math.max(0, innerHeight - view.height - view.offsetTop) + "px");
+    $("log").scrollTop = $("log").scrollHeight;
+  };
+  visualViewport.addEventListener("resize", fit);
+  visualViewport.addEventListener("scroll", fit);
+}
+/* Ao voltar de outro app, reconecta na hora em vez de esperar a próxima tentativa. */
+document.addEventListener("visibilitychange", () => {
+  if (!document.hidden && !stopped && ws.readyState === 3) { clearTimeout(retryTimer); connect(); }
+});
 connect();
 """
 
@@ -1581,7 +1688,8 @@ for key, value in PAGE_VALUES.items():
 
 PAGE = (
     '<!doctype html><html lang="pt-BR"><head><meta charset="utf-8">'
-    '<meta name="viewport" content="width=device-width, initial-scale=1">'
+    '<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">'
+    '<meta name="theme-color" content="#123f39">'
     '<title>Damas Online</title><link rel="icon" href="data:,">'
     f"<style>{CSS}</style></head><body>{BODY}<script>{JS}</script></body></html>"
 )
