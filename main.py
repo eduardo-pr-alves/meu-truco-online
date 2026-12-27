@@ -32,6 +32,8 @@ RECONNECT_SECONDS = 60   # tolerância para quem caiu no meio da partida
 READY_SECONDS = 5        # confirmação automática antes de abrir a mesa
 TRICK_PAUSE = 1.8        # pausa para ver a vaza completa
 HAND_PAUSE = 4.0         # pausa para ver o resultado da mão
+BOT_WAIT = 45            # espera na fila antes de completar a mesa com bots
+BOT_DELAY = (0.9, 2.0)   # quanto um bot "pensa" antes de agir
 CHAT_LIMIT = 250
 CHAT_HISTORY = 50
 MAX_CONNECTIONS = 2000
@@ -313,6 +315,97 @@ class Game:
 
 
 # --------------------------------------------------------------------------
+# Bots: decidem só com Game.view(), o mesmo que uma pessoa veria no assento
+# --------------------------------------------------------------------------
+
+BOT_NAMES = ["Bot Zeca", "Bot Dita", "Bot Tião", "Bot Lia", "Bot Juca", "Bot Nair"]
+CARD_ODDS = {"3": .72, "2": .58, "A": .45, "K": .33, "J": .24, "Q": .16}
+
+
+def card_odds(card, manilha):
+    """Chance aproximada de a carta ganhar uma vaza."""
+    if card[0] == manilha:
+        return .9 + .033 * SUITS.index(card[1])
+    return CARD_ODDS.get(card[0], .08)
+
+
+def bot_odds(view):
+    """Chance aproximada de a dupla ganhar a mão."""
+    if view["blind"]:
+        return .5
+    seat, manilha, tricks = view["seat"], view["manilha"], view["tricks"]
+    cards = [card for card in view["hand"] if card]
+    cards += [entry["card"] for entry in view["table"]
+              if entry["seat"] % 2 == seat % 2 and entry["card"] != "back"]
+    cards += view["partnerHand"] or []
+    top = sorted((card_odds(card, manilha) for card in cards), reverse=True)
+    a, b = (top + [0, 0])[:2]
+    if len(tricks) == 2:
+        # Última vaza: se a carta deles já ganha das nossas, sobra pouco.
+        theirs = [strength(entry["card"], manilha) for entry in view["table"]
+                  if entry["seat"] % 2 != seat % 2 and entry["card"] != "back"]
+        ours = [strength(card, manilha) for card in cards]
+        if theirs and max(theirs) > max(ours, default=-1):
+            a *= .2
+    if len(tricks) == 2 or tricks == [None]:
+        return 1 - (1 - a) * .78
+    if tricks == ["us"]:
+        return 1 - (1 - a) * (1 - b * .6) * .75
+    if tricks == ["them"]:
+        return a * b + .25 * (a * (1 - b) + b * (1 - a))
+    return min(.97, a * b + .45 * (a * (1 - b) + b * (1 - a)) + .12)
+
+
+def bot_card(view):
+    """(posição, coberta?) da carta que o bot joga."""
+    slots = [slot for slot in range(3) if view["hand"][slot]]
+    if view["blind"]:
+        return rng.choice(slots), False
+    seat, manilha, tricks = view["seat"], view["manilha"], view["tricks"]
+    power = {slot: strength(view["hand"][slot], manilha) for slot in slots}
+    slots.sort(key=power.get)
+    weakest, strongest = slots[0], slots[-1]
+    table = [(entry["seat"], None if entry["card"] == "back" else entry["card"])
+             for entry in view["table"]]
+    if not table or tricks == [None] or tricks == [None, None]:
+        return strongest, False
+    best = {side: max((strength(card, manilha) for s, card in table
+                       if (s % 2 == seat % 2) == (side == "us")), default=-1)
+            for side in ("us", "them")}
+    last = len(table) == 3
+    # Com a primeira vaza ganha, empatar já basta.
+    margin = 0 if tricks[:1] == ["us"] else 1
+    if best["us"] >= best["them"] + margin and (last or best["us"] >= RANKS.index("3")):
+        return weakest, view["canCover"] and rng.random() < .4
+    enough = [slot for slot in slots
+              if power[slot] >= max(best["them"] + margin, best["us"] if not last else -1)]
+    if not enough:
+        return weakest, False
+    if last:
+        return enough[0], False
+    # Ainda faltam adversários: usa ao menos um ás, se tiver.
+    firm = [slot for slot in enough if power[slot] >= RANKS.index("A")]
+    return (firm or enough[-1:])[0], False
+
+
+def bot_move(view):
+    """Ação do bot: ("play", posição, coberta), ("ask",) ou ("respond", resposta)."""
+    odds = bot_odds(view)
+    if view["mustDecide"]:
+        return "respond", "accept" if odds > .5 else "run"
+    if view["mustRespond"]:
+        # Aceitar compensa acima deste ponto; a folga cobre a força de quem pediu.
+        fair = (1 - view["stake"] / view["pending"]) / 2 + .13
+        if view["higher"] and odds > .85 and rng.random() < .5:
+            return "respond", "raise"
+        return "respond", "accept" if odds + rng.uniform(-.08, .08) > fair else "run"
+    if view["canAsk"] and view["score"][0] + view["stake"] < GOAL:
+        if rng.random() < (.65 if odds > .74 else .03):
+            return ("ask",)
+    return ("play", *bot_card(view))
+
+
+# --------------------------------------------------------------------------
 # Jogadores, fila e mesas (tudo síncrono, dentro do mesmo event loop)
 # --------------------------------------------------------------------------
 
@@ -375,6 +468,8 @@ class Connection:
 
 
 class Player:
+    bot = False
+
     def __init__(self, tag):
         self.tag = tag
         self.token = secrets.token_urlsafe(24)
@@ -383,11 +478,20 @@ class Player:
         self.room = None
         self.seat = None
         self.drop_timer = None
+        self.joined = None
         self.chat_bucket = Bucket(1, 4)
+
+    @property
+    def online(self):
+        return self.bot or self.conn is not None
 
     def send(self, data):
         if self.conn is not None:
             self.conn.send(data)
+
+
+class Bot(Player):
+    bot = True
 
 
 class Lobby:
@@ -395,6 +499,7 @@ class Lobby:
         self.players = {}   # token -> Player
         self.tags = set()
         self.queue = []
+        self.bot_timer = None
 
     def new_player(self):
         while True:
@@ -439,8 +544,16 @@ class Lobby:
     def join(self, player):
         if player.room or player.match or player in self.queue:
             return
+        player.joined = time.monotonic()
         self.queue.append(player)
         self.update()
+
+    def join_bots(self, player):
+        """Mesa na hora, só com bots."""
+        if player.room or player.match:
+            return
+        self.leave(player)
+        Room(self, [player])
 
     def leave(self, player):
         if player.room is not None:
@@ -454,15 +567,29 @@ class Lobby:
     def update(self):
         while len(self.queue) >= 4:
             group, self.queue = self.queue[:4], self.queue[4:]
-            for player in group:
-                player.send({"t": "queue", "n": 4})
             Match(self, group)
+        if self.bot_timer is not None:
+            self.bot_timer.cancel()
+            self.bot_timer = None
+        if not self.queue:
+            return
+        # Conta a partir de quem está esperando há mais tempo.
+        oldest = min(player.joined for player in self.queue)
+        left = max(0, oldest + BOT_WAIT - time.monotonic())
+        self.bot_timer = asyncio.get_running_loop().call_later(left, self.fill)
         for player in self.queue:
-            player.send({"t": "queue", "n": len(self.queue)})
+            player.send({"t": "queue", "n": len(self.queue), "left": round(left)})
+
+    def fill(self):
+        """Espera esgotada: quem está na fila joga, e bots completam a mesa."""
+        group, self.queue = self.queue, []
+        self.update()
+        if group:
+            Match(self, group)
 
 
 class Match:
-    """Confere se os quatro ainda respondem antes de abrir a mesa."""
+    """Confere se todos ainda respondem antes de abrir a mesa."""
 
     def __init__(self, lobby, players):
         self.lobby = lobby
@@ -470,6 +597,7 @@ class Match:
         self.waiting = set(players)
         for player in players:
             player.match = self
+            player.send({"t": "queue", "n": 4})
             player.send({"t": "check"})
         self.timer = asyncio.get_running_loop().call_later(READY_SECONDS, self.expire)
 
@@ -500,13 +628,15 @@ class Match:
 class Room:
     def __init__(self, lobby, players):
         self.lobby = lobby
-        self.players = list(players)
+        names = rng.sample(BOT_NAMES, 4 - len(players))
+        self.players = list(players) + [Bot(name) for name in names]
         rng.shuffle(self.players)
         for seat, player in enumerate(self.players):
             player.room, player.seat = self, seat
         self.game = Game()
         self.chat = deque(maxlen=CHAT_HISTORY)
         self.timer = None
+        self.bot_timer = None
         self.deadline = None
         self.step()
 
@@ -537,6 +667,7 @@ class Room:
                 self.deadline = time.monotonic() + delay
             self.timer = asyncio.get_running_loop().call_later(
                 delay, self.tick, action)
+        self.plan_bot()
         self.broadcast()
         if phase == "over":
             self.close()
@@ -545,14 +676,39 @@ class Room:
         action()
         self.step()
 
+    def plan_bot(self):
+        """Agenda a ação do bot da vez, se houver um."""
+        if self.bot_timer is not None:
+            self.bot_timer.cancel()
+            self.bot_timer = None
+        game = self.game
+        if game.phase == "play":
+            seats = [game.turn]
+        else:
+            seats = [seat for seat in range(4)
+                     if game.must_respond(seat) or game.must_decide_eleven(seat)]
+            # Truco e mão de onze quem responde é a pessoa da dupla, se houver.
+            if any(not self.players[s].bot and self.players[s].online for s in seats):
+                return
+        seats = [seat for seat in seats if self.players[seat].bot]
+        if seats:
+            self.bot_timer = asyncio.get_running_loop().call_later(
+                rng.uniform(*BOT_DELAY), self.run_bot, rng.choice(seats))
+
+    def run_bot(self, seat):
+        action, *args = bot_move(self.game.view(seat))
+        getattr(self.game, action)(seat, *args)
+        self.step()
+
     def broadcast(self):
         for player in self.players:
-            self.send_state(player)
+            if player.conn is not None:
+                self.send_state(player)
 
     def send_state(self, player):
         view = self.game.view(player.seat)
         view["t"] = "state"
-        view["players"] = [{"tag": p.tag, "online": p.conn is not None}
+        view["players"] = [{"tag": p.tag, "online": p.online, "bot": p.bot}
                            for p in self.players]
         view["limit"] = TURN_SECONDS
         view["left"] = (None if self.deadline is None
@@ -579,12 +735,14 @@ class Room:
     def disconnected(self, player):
         player.drop_timer = asyncio.get_running_loop().call_later(
             RECONNECT_SECONDS, self.leave, player)
+        self.plan_bot()  # se só sobrou o bot na dupla, ele passa a responder
         self.broadcast()
 
     def reconnected(self, player):
         if player.drop_timer is not None:
             player.drop_timer.cancel()
             player.drop_timer = None
+        self.plan_bot()
         self.broadcast()
         for scope, author, text in self.chat:
             if scope == "all" or author.seat % 2 == player.seat % 2:
@@ -628,6 +786,8 @@ def handle_message(lobby, player, data):
     kind = data.get("t")
     if kind == "join":
         lobby.join(player)
+    elif kind == "bots":
+        lobby.join_bots(player)
     elif kind == "leave":
         lobby.leave(player)
     elif kind == "ready":
@@ -757,6 +917,8 @@ h1 { font: 400 clamp(76px, 24vw, 132px)/.86 var(--sign); color: var(--enamel);
   color: var(--ink); box-shadow: 0 4px 0 var(--enamel-edge); }
 .mode strong { display: block; font: 400 28px/1.1 var(--sign); }
 .mode:hover:enabled { background: #ffca4d; }
+.mode.alt { background: var(--paper); box-shadow: 0 4px 0 #b9ab86; }
+.mode.alt:hover:enabled { background: #fff; }
 .mode:disabled { background: transparent; color: var(--paper); cursor: default;
   box-shadow: inset 0 0 0 2px #ffffff40; }
 details { margin-top: 22px; }
@@ -764,6 +926,8 @@ summary { cursor: pointer; font-weight: 700; padding: 6px 0; }
 details p { margin-top: 8px; }
 .note { margin-top: 18px; font-size: 14px; color: #cfe0d8; }
 .tag-big { font: 400 56px/1.1 var(--sign); color: var(--enamel); letter-spacing: .03em; }
+.queue-acts { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 22px; }
+#queue-text { margin-bottom: 0; } #queue-left { margin-top: 6px; min-height: 42px; }
 .slots { display: flex; gap: 10px; margin: 22px 0 12px; }
 .slots i { width: 52px; height: 74px; border-radius: 7px; border: 2px dashed #ffffff59; }
 .slots i.on { border: 3px solid var(--paper);
@@ -920,6 +1084,7 @@ BODY = r"""
     <p class="lead">Quatro na mesa, dois contra dois. Escolha o modo e a gente acha o resto da turma.</p>
     <div class="modes">
       <button class="mode" id="join"><strong>Paulista</strong>A vira define a manilha. Vai a 12.</button>
+      <button class="mode alt" id="join-bots"><strong>Paulista com bots</strong>Começa na hora: você e três bots.</button>
       <button class="mode" disabled><strong>Mineiro</strong>Em breve.</button>
     </div>
     <details>
@@ -940,8 +1105,11 @@ BODY = r"""
     <p class="tag-big" id="my-tag"></p>
     <div class="slots" id="slots" aria-hidden="true"><i></i><i></i><i></i><i></i></div>
     <p class="lead" id="queue-text" aria-live="polite"></p>
-    <button class="btn" id="cancel">Sair da fila</button>
-    <p class="note">Deixe esta aba aberta. A mesa abre sozinha quando houver quatro jogadores.</p>
+    <p class="note" id="queue-left"></p>
+    <div class="queue-acts">
+      <button class="btn hot" id="queue-bots">Jogar só com bots</button>
+      <button class="btn" id="cancel">Sair da fila</button>
+    </div>
   </div>
 </main>
 
@@ -990,6 +1158,7 @@ const SUIT = {o: ["♦", "ouros"], e: ["♠", "espadas"], c: ["♥", "copas"], p
 const CALL = {3: "Truco!", 6: "Seis!", 9: "Nove!", 12: "Doze!"};
 
 let ws, screen = "menu", tag = "", st = null, prev = null, retries = 0, stopped = false;
+let mode = "join", fillAt = null;
 let covering = false, bubble = null, bubbleTimer, toastTimer, lastEvent = 0;
 let log = [], scope = "all", chatOpen = false, unread = {all: 0, team: 0};
 const muted = new Set();
@@ -1028,7 +1197,7 @@ function connect() {
   ws.onmessage = event => receive(JSON.parse(event.data));
   ws.onclose = event => {
     if (event.code === 4001) {
-      stopped = true; show("menu"); $("join").disabled = true;
+      stopped = true; show("menu"); $("join").disabled = $("join-bots").disabled = true;
       toast("O jogo foi aberto em outra aba. Continue por lá.", 0); return;
     }
     if (stopped) return;
@@ -1051,17 +1220,32 @@ function receive(msg) {
     [...$("slots").children].forEach((slot, i) => slot.className = i < n ? "on" : "");
     $("queue-text").textContent = n === 4 ? "Mesa completa. Embaralhando…"
       : `${n} de 4 jogadores. Faltam ${4 - n}.`.replace("Faltam 1.", "Falta 1.");
+    $("queue-bots").disabled = n === 4;
+    fillAt = n === 4 ? null : Date.now() + msg.left * 1000;
+    countdown();
   } else if (msg.t === "check") {
     send({t: "ready"});
   } else if (msg.t === "state") {
-    if (screen !== "game") newTable();
+    if (screen !== "game" || (st && st.phase === "over")) newTable();
     prev = st; st = msg; update();
+    if (!prev) {
+      // Só com bots na mesa não há com quem conversar.
+      $("chat").hidden = st.players.every((player, seat) => player.bot || seat === st.seat);
+      renderChat();
+    }
   } else if (msg.t === "chat") {
     addChat(msg);
   } else if (msg.t === "error") {
     toast(msg.text);
   }
 }
+function countdown() {
+  const left = fillAt === null ? null : Math.max(0, Math.round((fillAt - Date.now()) / 1000));
+  $("queue-left").textContent = left === null ? ""
+    : `Deixe esta aba aberta. Se ninguém mais entrar, bots completam a mesa em ${left} s.`;
+}
+setInterval(countdown, 1000);
+function start(next) { mode = next; send({t: mode}); }
 function newTable() {
   show("game"); st = prev = null; log = []; unread = {all: 0, team: 0}; muted.clear();
   lastEvent = 0; bubble = null; covering = false; $("chat-text").value = ""; $("count").textContent = 250;
@@ -1229,18 +1413,20 @@ function renderChat() {
   const total = unread.all + unread.team;
   $("unread").hidden = !total; $("unread").textContent = total;
   $("chat-text").placeholder = scope === "all" ? "Para a mesa toda" : "Só para sua dupla";
-  const mate = st && st.players[(st.seat + 2) % 4].tag;
+  const partner = st && st.players[(st.seat + 2) % 4], mate = partner && partner.tag;
   const lines = log.filter(m => m.scope === scope).map(m => el("p", null,
     el("button", {type: "button", title: m.tag === tag ? "" : "Silenciar", className: m.tag === tag || m.tag === mate ? "mate" : "",
       onclick: () => mute(m.tag)}, m.tag === tag ? "Você" : m.tag), " " + m.text));
   if (!lines.length) lines.push(el("p", {className: "empty"}, scope === "all"
-    ? "Os quatro da mesa leem o que você escrever aqui." : "Só a sua dupla lê o que você escrever aqui."));
+    ? "A mesa toda lê o que você escrever aqui." : partner && partner.bot ? "Sua dupla é um bot e não lê mensagens."
+    : "Só a sua dupla lê o que você escrever aqui."));
   $("log").replaceChildren(...lines); $("log").scrollTop = $("log").scrollHeight;
 }
 
-$("join").onclick = () => send({t: "join"});
+$("join").onclick = () => start("join");
+$("join-bots").onclick = $("queue-bots").onclick = () => start("bots");
 $("cancel").onclick = () => { send({t: "leave"}); show("menu"); };
-$("again").onclick = () => send({t: "join"});
+$("again").onclick = () => start(mode);
 $("to-menu").onclick = () => show("menu");
 $("tab-all").onclick = () => setScope("all");
 $("tab-team").onclick = () => setScope("team");
@@ -1406,6 +1592,26 @@ def selftest():
                     ["accept", "run"] + (["raise"] if can_raise else [])))
         check(game.phase == "over" and max(game.score) == GOAL and min(game.score) < GOAL,
               "partida termina em 12")
+
+    # bots: só fazem jogadas válidas e ganham de quem joga ao acaso
+    def random_move(view):
+        if view["mustRespond"] or view["mustDecide"]:
+            return "respond", rng.choice(["accept", "run"])
+        return "play", rng.choice([s for s in range(3) if view["hand"][s]]), False
+
+    wins = 0
+    for _ in range(300):
+        game = Game()
+        while game.phase != "over":
+            if game.phase in ("trick_end", "hand_end"):
+                game.advance()
+                continue
+            seat = game.turn if game.phase == "play" else next(
+                s for s in range(4) if game.must_respond(s) or game.must_decide_eleven(s))
+            action, *args = (random_move if seat % 2 else bot_move)(game.view(seat))
+            getattr(game, action)(seat, *args)
+        wins += game.winner == 0
+    check(wins > 200, f"bots ganham do acaso ({wins} de 300)")
     print("Tudo certo.")
 
 
