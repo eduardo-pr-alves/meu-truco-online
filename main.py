@@ -906,7 +906,7 @@ button:focus-visible, input:focus-visible { outline: var(--p) solid #fff; outlin
 h1, h2, b, strong { font-weight: 400; }
 
 /* moldura de pixels: quatro sombras deslocadas deixam os cantos chanfrados */
-.btn, .mode, .card, .table, .bubble, .mates, .strip, #chat-box, #over > div, #toast, .lesson, .step, .ladder li {
+.btn, .mode, .card, .plaque, .bubble, .mates, .strip, #chat-box, #over > div, #toast, .lesson, .step, .ladder li {
   --line: var(--ink);
   --frame: 0 calc(var(--p) * -1) var(--line), 0 var(--p) var(--line),
     calc(var(--p) * -1) 0 var(--line), var(--p) 0 var(--line);
@@ -989,40 +989,50 @@ h1 { font-size: clamp(5.6rem, 32vw, 11rem); line-height: .72; margin: 0 0 1.4rem
 .stake b { font-size: 2.5rem; line-height: .8; color: var(--enamel); }
 .quit { min-width: 44px; min-height: 44px; padding: 0 4px; background: none; text-decoration: underline; font-size: 1.05rem; }
 
-.table { grid-area: table; position: relative; min-width: 0; min-height: 0; margin: calc(var(--p) * 3); padding: 8px;
-  display: grid; grid-template: "vira manilha tricks" auto "seats seats seats" 1fr / auto 1fr auto; align-items: center; justify-items: start; gap: 0 14px;
-  background: conic-gradient(var(--dark) 25%, #296d60 0 50%, var(--dark) 0 75%, #296d60 0) 0 0 / 32px 32px;
-  box-shadow: var(--frame), 0 0 0 calc(var(--p) * 2) var(--enamel), 0 0 0 calc(var(--p) * 3) var(--ink); }
-.vira { grid-area: vira; --cw: calc(var(--tc) * .7); margin: calc(var(--cw) / 18); }
-.manilha { grid-area: manilha; line-height: 1; } .manilha svg { display: block; height: calc(var(--tc) * .5); margin-top: 6px; }
-.tricks { grid-area: tricks; justify-self: end; text-align: right; line-height: 1; }
-.tricks div { display: flex; gap: 6px; margin-top: 6px; justify-content: flex-end; }
-.tricks i { width: 1.5rem; height: 1.5rem; border: 3px solid var(--ink); background: #0003; font-style: normal;
-  line-height: 1rem; text-align: center; color: #fff; }
-.tricks i.us { background: var(--blue); } .tricks i.them { background: var(--red); }
-.tricks i.tie { background: var(--paper); color: var(--ink); }
-
-.seats { grid-area: seats; justify-self: center; display: flex; --cw: var(--tc); gap: calc(var(--cw) / 9 + 5px); }
-.seat { position: relative; width: var(--cw); }
-.label { height: 38px; display: flex; flex-direction: column; align-items: center; justify-content: end; margin-bottom: calc(var(--cw) / 18 + 4px); line-height: 1; white-space: nowrap; }
-.name { font-size: 1rem; padding: 1px 5px 4px; background: var(--red); }
-.p0 .name, .p2 .name { background: var(--blue); }
+/* mesa redonda: tudo se mede pelo espaço que sobrou para ela (cqw, cqh) */
+.table { grid-area: table; position: relative; min-width: 0; min-height: 0; margin: 8px; container-type: size; display: grid; place-items: center; }
+.table > * { --w: min(100cqw, 190cqh); --h: min(100cqh, 104cqw); --rim: calc(var(--p) * 5); --lab: 1.35rem;
+  --tc: min((var(--h) - var(--rim) * 2 - var(--lab) - var(--p) * 2 - 14px) / 3.18, var(--w) / 3.8, 180px); }
+.ring { position: relative; width: var(--w); height: var(--h); --cw: var(--tc); }
+.felt { position: absolute; inset: 0; width: 100%; height: 100%; image-rendering: pixelated; }
+.seat { position: absolute; width: var(--cw); height: calc(var(--cw) * 26 / 18); }
+.p2 { left: calc(50% - var(--cw) / 2); top: calc(var(--rim) + var(--lab) + var(--cw) / 18); }
+.p0 { left: calc(50% - var(--cw) / 2); bottom: calc(var(--rim) + var(--p) * 2 + 5px + var(--cw) / 18); }
+.p1, .p3 { top: calc(50% - var(--cw) * .72 + 4px); } .p1 { right: 7.5%; } .p3 { left: 7.5%; }
+.label { position: absolute; left: 50%; transform: translateX(-50%); display: flex; flex-direction: column; align-items: center; line-height: 1; white-space: nowrap;
+  top: calc(100% + var(--cw) / 18 + 4px); }
+.p2 .label { flex-direction: row; gap: 6px; top: auto; bottom: calc(100% + var(--cw) / 18 + 2px); }
+.name { font-size: 1.05rem; padding: 0 5px 3px; background: var(--red); }
+.p2 .name { background: var(--blue); }
 .seat.turn .name { background: var(--enamel); color: var(--ink); }
 .seat.off .name { text-decoration: line-through; }
-.label small { font-size: .85rem; min-height: 1em; }
-.slot { width: var(--cw); height: calc(var(--cw) * 26 / 18); display: flex; align-items: center; justify-content: center; background: #0d332e99;
-  box-shadow: 0 0 0 3px #0d332e; }
+.label small { font-size: .9rem; text-shadow: 1px 1px var(--ink), -1px 1px var(--ink), 1px -1px var(--ink), -1px -1px var(--ink); }
+.slot { width: 100%; height: 100%; display: flex; align-items: center; justify-content: center; background: #0d332e99; box-shadow: 0 0 0 3px #0d332e; color: #cfe0d8; }
 .seat.turn .slot { box-shadow: 0 0 0 3px var(--enamel); }
 .slot > .mini { --cw: calc(var(--tc) * .2); margin: 0 calc(var(--tc) * .03); }
 .new { animation: drop .2s steps(3); }
 @keyframes drop { from { opacity: 0; scale: 1.4; } }
-.bubble { position: absolute; z-index: 5; left: 50%; top: 18px; transform: translate(-50%, -50%); white-space: nowrap; --line: var(--ink);
+
+/* nos cantos, fora da roda: vira, manilha e vazas */
+.plaque { position: absolute; z-index: 1; background: var(--ink); line-height: 1; font-size: 1rem; }
+.vira { position: absolute; z-index: 1; left: calc(var(--cw) / 18 + 1px); top: calc(var(--cw) / 18 + 1px);
+  --cw: min(var(--tc) * .74, (var(--h) / 2 - var(--tc) * .76 - 10px) / 1.6); }
+.manilha { right: 3px; top: 3px; padding: 4px 7px 6px; text-align: center; }
+.manilha svg { display: block; height: calc(var(--tc) * .36); margin: 5px auto 0; }
+.tricks { right: 3px; bottom: 3px; padding: 4px 6px 5px; display: flex; align-items: center; gap: 7px; }
+.tricks div { display: flex; gap: 4px; }
+.tricks i { width: 1.3rem; height: 1.3rem; border: 3px solid #554c3c; font-style: normal; line-height: .85rem; text-align: center; color: #fff; }
+.tricks i.us { background: var(--blue); } .tricks i.them { background: var(--red); }
+.tricks i.tie { background: var(--paper); color: var(--ink); }
+
+.bubble { position: absolute; z-index: 5; left: 50%; top: calc(100% + 1.2rem); transform: translate(-50%, -50%); white-space: nowrap; --line: var(--ink);
   background: #fff; color: var(--red); padding: 2px 12px 8px; font-size: 1.9rem; line-height: 1; animation: shake .3s steps(3); }
-.p0 .bubble { left: 0; transform: translate(0, -50%); } .p3 .bubble { left: auto; right: 0; transform: translate(0, -50%); }
+.p2 .bubble { top: calc(var(--cw) / -18); transform: translate(-50%, -100%); } .p0 .bubble { top: 78%; }
+.p1 .bubble { left: auto; right: -8px; transform: translate(0, -50%); } .p3 .bubble { left: -8px; transform: translate(0, -50%); }
 @keyframes shake { 0% { translate: 0 -8px; } 33% { translate: -8px 0; } 66% { translate: 8px 0; } }
-.seats.hide { visibility: hidden; }
-.mates { grid-area: seats; justify-self: center; z-index: 4; background: var(--ink); --line: var(--paper); padding: 6px 14px 14px; text-align: center; line-height: 1; }
-.mates > div { display: flex; --cw: calc(var(--tc) * .92); gap: calc(var(--cw) / 9 + 5px); margin-top: calc(var(--cw) / 18 + 8px); }
+.seat.hide { visibility: hidden; }
+.mates { position: absolute; z-index: 4; bottom: calc(50% - var(--h) / 2 + var(--rim) + 6px); background: var(--ink); --line: var(--paper); padding: 6px 14px 14px; text-align: center; line-height: 1; }
+.mates > div { display: flex; --cw: calc(var(--tc) * .95); gap: calc(var(--cw) / 9 + 5px); margin-top: calc(var(--cw) / 18 + 8px); }
 
 .strip { grid-area: strip; display: flex; align-items: center; gap: 12px; min-width: 0; padding: 2px 12px 5px; background: var(--ink); }
 #status { flex: 1; min-width: 0; line-height: 1; }
@@ -1081,19 +1091,16 @@ h1 { font-size: clamp(5.6rem, 32vw, 11rem); line-height: .72; margin: 0 0 1.4rem
 
 /* computador: chat à esquerda, mão no centro, botões à direita */
 @media (min-width: 1000px) {
-  :root { --hand: min(22dvh, 224px, (100vw - var(--chat) - 372px) / 3.34);
-    --tc: min((100vw - var(--chat) - 330px) / 4.45, (100dvh - 11.6rem - 40px - var(--hand) * 1.56) / 1.56, 190px); --chat: 0px; }
+  :root { --chat: 0px; --hand: min(18.5dvh, 210px, (100vw - var(--chat) - 390px) / 3.34); }
   :root:has(#game.chatting:not([hidden])) { --chat: 370px; }
   #menu .panel { width: min(1160px, 100%); display: grid; grid-template-columns: 1.1fr 1fr; gap: 72px; align-items: center; }
-  #game { grid-template: "bar bar bar" 3.2rem "table table table" minmax(0, 1fr) "strip strip strip" 2.8rem ". hand deck" auto / minmax(0, 1fr) auto minmax(0, 1fr);
-    row-gap: 12px; padding: 0 max(20px, env(safe-area-inset-right)) calc(20px + env(safe-area-inset-bottom)) calc(max(20px, env(safe-area-inset-left)) + var(--chat)); }
+  #game { grid-template: "bar bar bar" 3.2rem "table table table" minmax(0, 1fr) "strip hand deck" auto / minmax(0, 1fr) auto minmax(0, 1fr);
+    row-gap: 10px; padding: 0 max(20px, env(safe-area-inset-right)) calc(16px + env(safe-area-inset-bottom)) calc(max(20px, env(safe-area-inset-left)) + var(--chat)); }
   .bar { margin: 0 -20px 0 calc(-20px - var(--chat)); }
-  .table { grid-template: ". seats ." 1fr "vira seats tricks" auto "manilha seats ." auto ". seats ." 1fr / minmax(110px, 1fr) auto minmax(110px, 1fr); padding: 12px 20px; gap: 10px 16px; }
-  .vira { --cw: calc(var(--tc) * .8); justify-self: center; } .manilha { justify-self: center; text-align: center; } .manilha svg { margin: 6px auto 0; height: calc(var(--tc) * .32); }
-  .tricks { justify-self: center; text-align: center; } .tricks div { justify-content: center; gap: 5px; } .tricks i { width: 1.25rem; height: 1.25rem; line-height: .8rem; }
-  .label { height: 46px; } .name { font-size: 1.2rem; } .label small { font-size: 1rem; }
-  .strip { justify-self: center; width: min(100%, 760px); }
-  .deck { padding-left: 20px; align-items: center; } #acts { flex-direction: column; max-width: 200px; } #acts .btn { flex: none; padding-left: 8px; padding-right: 8px; }
+  .name { font-size: 1.2rem; } .label small { font-size: 1rem; } .table > * { --lab: 1.6rem; }
+  .strip { width: min(100% - 24px, 300px); justify-self: end; align-self: center; margin-right: 24px; flex-direction: column; align-items: stretch; gap: 4px; padding: 10px 14px 12px; min-height: 8.4rem; justify-content: center; text-align: center; }
+  #status { flex: none; } #status small { margin-top: 6px; } .clock { text-align: center; font-size: 3.2rem; }
+  .deck { padding-left: 24px; align-items: center; } #acts { flex-direction: column; max-width: 220px; } #acts .btn { flex: none; padding-left: 8px; padding-right: 8px; }
   #chat-open { position: fixed; left: 20px; bottom: 20px; }
   #chat-box { left: 20px; bottom: 20px; }
 }
@@ -1102,12 +1109,10 @@ h1 { font-size: clamp(5.6rem, 32vw, 11rem); line-height: .72; margin: 0 0 1.4rem
 }
 /* celular em pé e tablet: tudo na largura da tela, botões perto do polegar */
 @media (max-width: 999px) {
-  :root { --hand: min((100vw - 36px - var(--sides)) / 3.34, 20dvh, 190px);
-    --tc: min((100vw - 66px - var(--sides)) / 4.45, (100dvh - 370px - var(--ends) - var(--hand) * 1.56) / 2.66, 150px); }
+  :root { --hand: min((100vw - 36px - var(--sides)) / 3.34, 17dvh, 190px); }
   #game { grid-template: "bar" calc(3.2rem + env(safe-area-inset-top)) "table" minmax(0, 1fr) "strip" 2.8rem "hand" auto "deck" 50px / minmax(0, 1fr); row-gap: 14px;
     padding-bottom: calc(14px + env(safe-area-inset-bottom)); }
   .strip, .deck { margin: 0 calc(16px + env(safe-area-inset-right)) 0 calc(16px + env(safe-area-inset-left)); }
-  .table { margin: calc(var(--p) * 3 - 2px) calc(16px + env(safe-area-inset-right)) 4px calc(16px + env(safe-area-inset-left)); }
   .hero { --cw: min(7.4dvh, 18vw); margin-bottom: 20px; } h1 { font-size: clamp(5rem, 22vw, 7.4rem); }
   #chat-box { left: 0; right: 0; bottom: var(--keyboard, 0px); width: auto; padding-bottom: env(safe-area-inset-bottom);
     height: min(460px, calc(var(--view, 100dvh) * .7)); }
@@ -1121,14 +1126,13 @@ h1 { font-size: clamp(5.6rem, 32vw, 11rem); line-height: .72; margin: 0 0 1.4rem
   .modes { gap: 14px; } .mode { padding: 7px 14px 11px; font-size: 1rem; line-height: 1.1; } .mode strong { font-size: 1.6rem; }
   .btn { padding-left: 12px; padding-right: 12px; font-size: 1.15rem; } .btn:active:enabled { padding-left: 12px; padding-right: 12px; }
 
-  :root { --hand: min((100vw - 30px - var(--sides)) / 3.34, 20.5dvh);
-    --tc: min((100vw - 54px - var(--sides)) / 4.45, (100dvh - 288px - var(--ends) - var(--hand) * 1.56) / 2.66); }
-  #game { grid-template-rows: calc(max(50px, 2.6rem) + env(safe-area-inset-top)) minmax(0, 1fr) 50px auto 48px; row-gap: 11px; padding-bottom: calc(10px + env(safe-area-inset-bottom)); }
+  :root { --hand: min((100vw - 30px - var(--sides)) / 3.34, 16.6dvh); }
+  #game { grid-template-rows: calc(max(50px, 2.6rem) + env(safe-area-inset-top)) minmax(0, 1fr) max(46px, 2.35rem) auto 48px; row-gap: 9px; padding-bottom: calc(10px + env(safe-area-inset-bottom)); }
   .stake { gap: 5px; font-size: 1rem; } .stake b { font-size: 2.1rem; }
   .bar { gap: 6px; padding-left: calc(8px + env(safe-area-inset-left)); padding-right: calc(8px + env(safe-area-inset-right)); }
   .score { gap: 20px; } .side b { font-size: 2.1rem; } .side span { font-size: 1.15rem; } .pips { gap: 2px; } .pips i { width: 7px; height: 6px; }
   .strip, .deck { margin: 0 calc(12px + env(safe-area-inset-right)) 0 calc(12px + env(safe-area-inset-left)); }
-  .table { margin: 7px calc(12px + env(safe-area-inset-right)) 3px calc(12px + env(safe-area-inset-left)); padding: 6px; }
+  .table { margin: 0 calc(6px + env(safe-area-inset-right)) 0 calc(6px + env(safe-area-inset-left)); }
   .bubble { font-size: 1.6rem; padding: 0 9px 5px; }
   #status b { font-size: 1.3rem; } #status small { font-size: .95rem; } .clock { font-size: 2.3rem; }
   .deck, #acts { gap: 12px; }
@@ -1150,32 +1154,25 @@ h1 { font-size: clamp(5.6rem, 32vw, 11rem); line-height: .72; margin: 0 0 1.4rem
 @media (max-width: 760px) and (max-height: 600px) and (max-aspect-ratio: 5/4) {
   html { font-size: 18px; }
   #menu .hero { display: none; } .mode strong { font-size: 1.45rem; } .modes { gap: 12px; } h1 { font-size: 4.6rem; margin-bottom: .8rem; }
-  :root { --tc: min((100vw - 62px - var(--sides)) / 5.62, (100dvh - 262px - var(--ends) - var(--hand) * 1.56) / 1.56); }
-  .table { grid-template: "manilha manilha tricks" 26px "vira seats seats" 1fr / auto 1fr auto; gap: 0 calc(var(--tc) / 9 + 5px); }
-  .vira { --cw: var(--tc); margin: 0; align-self: center; translate: 0 calc(16px + var(--tc) / 36); }
-  .manilha, .tricks { display: flex; align-items: center; gap: 8px; } .manilha svg { height: 22px; margin: 0; }
-  .tricks div { margin: 0; gap: 4px; } .tricks i { width: 1.2rem; height: 1.2rem; border-width: 2px; line-height: .9rem; }
-  .bubble { top: 12px; font-size: 1.45rem; }
-  .label { height: 32px; margin-bottom: calc(var(--cw) / 18); } .name { font-size: .95rem; padding: 0 3px 3px; } .label small { font-size: .8rem; }
+  #game { grid-template-rows: 46px minmax(0, 1fr) 42px auto 46px; row-gap: 8px; }
+  .plaque { font-size: .9rem; } .tricks i { width: 1.1rem; height: 1.1rem; border-width: 2px; line-height: .8rem; } .tricks div { gap: 3px; } .tricks { padding: 2px 3px; } .tricks span { display: none; } .p1, .p3 { top: calc(50% - var(--cw) * .72 - 1px); }
+  .name { font-size: .95rem; padding: 0 3px 2px; } .label small { font-size: .8rem; } .table > * { --lab: 1.15rem; --rim: calc(var(--p) * 4); }
   .lesson { --cw: min((100vw - 96px) / 4.6, 11dvh); --tight: min((100vw - 96px) / 5.7, 8dvh); padding: .5rem .8rem; }
   .row { margin: .45rem 0; }
 }
 @media (max-width: 760px) and (max-height: 500px) and (max-aspect-ratio: 5/4) {
   html { font-size: 16.5px; }
   #menu .note { display: none; } .screen { padding: 12px 16px; } .lead { font-size: 1.05rem; } .mode { padding: 4px 12px 8px; }
-  :root { --hand: min((100vw - 30px - var(--sides)) / 3.34, 19dvh); --tc: min((100vw - 62px - var(--sides)) / 5.62, (100dvh - 228px - var(--ends) - var(--hand) * 1.56) / 1.56); }
-  #game { grid-template-rows: 46px minmax(0, 1fr) 42px auto 44px; row-gap: 8px; padding-bottom: 7px; }
-  .bar .pips { display: none; } .stake b { font-size: 1.9rem; } .btn { min-height: 44px; }
-  .table { padding: 3px 5px; grid-template-rows: 22px 1fr; } .label { height: 26px; } .name { font-size: .82rem; } .label small { font-size: .75rem; }
-  .vira { translate: 0 calc(13px + var(--tc) / 36); }
+  #game { grid-template-rows: 46px minmax(0, 1fr) 38px auto 44px; row-gap: 6px; padding-bottom: 6px; }
+  .bar .pips { display: none; } .stake b { font-size: 1.9rem; } .btn { min-height: 44px; } #status b { font-size: 1.15rem; } #status small { font-size: .9rem; } .clock { font-size: 2rem; }
   .mates { padding: 3px 10px 9px; }
   #tutorial .panel { gap: 9px; padding: 10px; } #tutorial .nav .btn { padding: 2px 8px 6px; }
   .lesson { --cw: min((100vw - 90px) / 4.6, 10dvh); --tight: min((100vw - 90px) / 5.7, 8.2dvh); padding: .4rem .7rem; } .lesson h2 { font-size: 1.5rem; margin-bottom: .2rem; } .lesson p { font-size: 1rem; margin-bottom: .3rem; } .row { margin: .3rem 0; } .row figcaption { margin-top: 5px; }
 }
 /* celular deitado: mesa de um lado, mão e botões do outro */
 @media (max-height: 560px) and (min-aspect-ratio: 5/4) {
-  :root { --p: 3px; --chat: 0px !important; --deck: calc(41vw - 10px); --hand: min((var(--deck) - 14px) / 3.34, (100dvh - 182px - var(--ends)) / 1.56);
-    --tc: min((59vw - 68px - var(--sides)) / 4.45, (100dvh - 130px - var(--ends)) / 2.66); }
+  @media (max-width: 640px) { .tricks span { display: none; } .tricks { padding: 3px 4px; } }
+  :root { --p: 3px; --deck: calc(41vw - 10px); --hand: min((var(--deck) - 14px) / 3.34, (100dvh - 182px - var(--ends)) / 1.56); }
   html { font-size: 18px; } .hero { display: none; }
   .screen { padding: 14px calc(20px + env(safe-area-inset-right)) 14px calc(20px + env(safe-area-inset-left)); }
   #menu .panel { width: 100%; display: grid; grid-template-columns: 1fr 1.1fr; gap: 32px; align-items: center; }
@@ -1186,10 +1183,8 @@ h1 { font-size: clamp(5.6rem, 32vw, 11rem); line-height: .72; margin: 0 0 1.4rem
     padding: 0 max(12px, env(safe-area-inset-right)) calc(10px + env(safe-area-inset-bottom)) max(12px, env(safe-area-inset-left)); }
   .bar { margin: 0 calc(-1 * max(12px, env(safe-area-inset-right))) 0 calc(-1 * max(12px, env(safe-area-inset-left))); }
   .stake { font-size: 1rem; } .side b, .stake b { font-size: 1.9rem; } .pips { margin-top: 2px; } .pips i { height: 5px; }
-  .table { margin: 7px 9px 9px; padding: 5px; } .strip, .deck { margin: 0; justify-self: stretch; width: auto; }
-  .manilha, .vira, .tricks { justify-self: start; text-align: left; } .tricks { justify-self: end; text-align: right; }
-  .table { grid-template: "vira manilha tricks" auto "seats seats seats" 1fr / auto 1fr auto; gap: 0 12px; } .vira { --cw: calc(var(--tc) * .7); translate: none; }
-  .label { height: 32px; } .name { font-size: 1rem; padding: 0 4px 3px; } .label small { font-size: .85rem; }
+  .table { margin: 0; } .strip, .deck { margin: 0; justify-self: stretch; align-self: stretch; width: auto; }
+  .plaque { font-size: .9rem; } .name { font-size: 1rem; padding: 0 4px 2px; } .label small { font-size: .85rem; } .table > * { --lab: 1.2rem; --rim: calc(var(--p) * 4); }
   .bubble { font-size: 1.6rem; padding: 0 9px 5px; }
   #status b { font-size: 1.25rem; } #status small { font-size: .9rem; } .clock { font-size: 2.1rem; }
   .deck { padding: 0; align-items: end; gap: 10px; } #acts { flex-flow: row wrap; max-width: none; gap: 10px; } #acts .btn { flex: 1 1 auto; }
@@ -1518,41 +1513,62 @@ function waiting(seat) {
   if (st.phase === "eleven") return !!st.mustDecide === (seat % 2 === st.seat % 2);
   return false;
 }
+/* Mesa redonda desenhada em pixels do tamanho exato do espaço, sem esticar. */
+const felt = el("canvas", {className: "felt", "aria-hidden": "true"});
+function drawFelt() {
+  const dot = parseFloat(getComputedStyle(document.documentElement).getPropertyValue("--p")) || 4;
+  const w = Math.round(felt.offsetWidth / dot), h = Math.round(felt.offsetHeight / dot);
+  if (!w || !h || (felt.width === w && felt.height === h && felt.dataset.done)) return;
+  felt.width = w; felt.height = h; felt.dataset.done = 1;
+  const pen = felt.getContext("2d");
+  const oval = (inset, drop, color) => {  // uma linha de pixels por vez
+    const a = w / 2 - inset, b = (h - 2) / 2 - inset, middle = (h - 2) / 2 + drop;
+    for (let y = 0; y < h; y++) {
+      const t = (y + .5 - middle) / b;
+      if (Math.abs(t) >= 1) continue;
+      const half = Math.round(a * (1 - Math.abs(t) ** 2.3) ** (1 / 2.3) - .3);
+      const left = Math.round(w / 2) - half;
+      for (let x = left; x < w - left; x++) { pen.fillStyle = typeof color === "string" ? color : color(x, y); pen.fillRect(x, y, 1, 1); }
+    }
+  };
+  oval(0, 2, "#1f1a12"); oval(0, 0, "#1f1a12"); oval(1, 0, "#c07f0e"); oval(1, -1, "#ffdc7a"); oval(2, 0, "#f3b933"); oval(4, 0, "#1f1a12");
+  oval(5, 0, (x, y) => ((x >> 3) + (y >> 3)) % 2 ? "#2c7466" : "#296d60");
+}
+new ResizeObserver(drawFelt).observe(felt);
 function renderTable() {
-  // Fileira na ordem da vez: você, rival, dupla, rival.
+  // Você embaixo, a dupla na frente e os rivais dos lados. A vez corre para a direita.
   const before = prev ? prev.table.length : 0;
-  const seats = [0, 1, 2, 3].map(p => {
+  const seats = [2, 3, 1, 0].map(p => {
     const seat = (st.seat + p) % 4, player = st.players[seat];
     const at = st.table.findIndex(entry => entry.seat === seat);
     const role = ["Você", "Rival", "Dupla", "Rival"][p];
-    const note = !player.online ? "Caiu" : seat === st.dealer ? "Deu cartas" : p ? role : "";
+    const note = !player.online ? "Caiu" : seat === st.dealer ? "Deu cartas" : role;
     const slot = el("div", {className: "slot"});
     if (at >= 0) {
       slot.append(card(st.table[at].card, "div", {className: (at >= before && at === st.table.length - 1 ? "new" : "")
         + (st.trickSeat === seat ? " best" : "")}));
     } else if (p) {
       slot.append(...Array.from({length: st.counts[seat]}, () => el("div", {className: "card mini", "aria-hidden": "true"}, cardArt("back"))));
-    }
-    return el("div", {className: `seat p${p}` + (waiting(seat) ? " turn" : "") + (player.online ? "" : " off")},
-      el("div", {className: "label"}, el("span", {className: "name", title: role}, p ? player.tag : "Você"), el("small", null, note)),
-      slot, bubble && bubble.seat === seat && el("div", {className: "bubble"}, bubble.text));
+    } else slot.append("Você");
+    return el("div", {className: `seat p${p}` + (waiting(seat) ? " turn" : "") + (player.online ? "" : " off") + (st.mustDecide && p !== 2 ? " hide" : "")},
+      slot, p > 0 && el("div", {className: "label"}, el("span", {className: "name", title: role}, player.tag), el("small", null, note)),
+      bubble && bubble.seat === seat && el("div", {className: "bubble"}, bubble.text));
   });
-  const vira = card(st.vira, "div", {className: "vira"});
-  const manilha = el("div", {className: "manilha", role: "img", "aria-label": "Manilha: " + st.manilha}, "Manilha",
-    sprite(RANK_ART[st.manilha], {"#": "#f3b933"}));
-  const tricks = el("div", {className: "tricks"}, "Vazas", el("div", null,
+  const vira = el("div", {className: "vira"}, card(st.vira));
+  const manilha = el("div", {className: "plaque manilha", role: "img", "aria-label": "Manilha: " + st.manilha}, "Manilha", sprite(RANK_ART[st.manilha], {"#": "#f3b933"}));
+  const tricks = el("div", {className: "plaque tricks"}, el("span", null, "Vazas"), el("div", null,
     ...[0, 1, 2].map(i => {
       const t = st.tricks[i];
       const [cls, mark, label] = t === undefined ? ["", "", "não jogada"] : t === null ? ["tie", "=", "empate"]
         : t === "us" ? ["us", "N", "nossa"] : ["them", "E", "deles"];
       return el("i", {className: cls, role: "img", "aria-label": `Vaza ${i + 1}: ${label}`}, mark);
     })));
-  $("table").replaceChildren(vira, manilha, tricks, el("div", {className: "seats" + (st.mustDecide ? " hide" : "")}, ...seats),
+  $("table").replaceChildren(el("div", {className: "ring"}, felt, ...seats), vira, manilha, ...(st.mustDecide ? [] : [tricks]),
     ...(st.mustDecide ? [el("div", {className: "mates"}, "Cartas da sua dupla", el("div", null, ...st.partnerHand.map(c => card(c))))] : []));
 }
 /* A faixa concentra tudo que acontece: vez, truco, fim de vaza e de mão. */
 function stripText() {
-  const me = `Você é ${tag}`, name = seat => st.players[seat].tag;
+  const me = `Você é ${tag}` + (st.dealer === st.seat ? ", deu cartas" : ""), name = seat => st.players[seat].tag;
   if (st.mustDecide) return ["turn", "Mão de onze", "Jogar vale 3, correr dá 1."];
   if (st.phase === "eleven") return ["", "Mão de onze", "A outra dupla está decidindo."];
   if (st.mustRespond) return ["call", `${CALL[st.pending]} Aceita?`, `Vale ${st.pending}. Sem resposta, corre.`];
@@ -1669,7 +1685,7 @@ const row = (cls, ...kids) => el("div", {className: "row " + cls}, ...kids);
 const labeled = (node, text) => el("figure", null, node, el("figcaption", null, text));
 const LESSONS = [
   ["Dois contra dois", () => [
-    para("São quatro na mesa: você, sua dupla e dois rivais. A vez passa sempre para um rival e depois para um parceiro."),
+    para("São quatro em roda. Sua dupla senta na sua frente, e os dois rivais ficam dos lados."),
     para("Ganha a partida a dupla que fizer 12 pontos primeiro. Os pontos vêm das mãos: cada mão começa valendo 1."),
     row("", ...["Ao", "Ke", "3c"].map(c => card(c, "div", {}, null))),
     para("Em cada mão, todo mundo recebe três cartas como essas.")]],
