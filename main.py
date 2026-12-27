@@ -16,9 +16,11 @@ import os
 import random
 import re
 import secrets
+import struct
 import sys
 import time
 import unicodedata
+import zlib
 from collections import deque
 
 from aiohttp import WSMsgType, web
@@ -858,6 +860,11 @@ async def index(request):
     return web.Response(text=PAGE, content_type="text/html", headers=PAGE_HEADERS)
 
 
+async def touch_icon(request):
+    return web.Response(body=TOUCH_ICON, content_type="image/png",
+                        headers={"Cache-Control": "public, max-age=86400"})
+
+
 async def health(request):
     return web.Response(text="ok")
 
@@ -874,6 +881,7 @@ def make_app():
     app.router.add_get("/", index)
     app.router.add_get("/ws", websocket)
     app.router.add_get("/healthz", health)
+    app.router.add_get("/apple-touch-icon.png", touch_icon)
     app.on_shutdown.append(close_sockets)
     return app
 
@@ -1981,17 +1989,102 @@ gX6JX/tlN8L+n8jAg5bsXdmxLkHf3NPSll/9SatDsjr3BydR9dJOggp5jRW9+HEs/fkkrKUn8sNt9AcA
 """
 CSS = CSS.replace("@FONT@", FONT.replace("\n", "")).replace("@TILE@", TILE)
 
+# Logo em pixels: um desenho de 32x32 e outro, mais simples, para abas de 16x16.
+LOGO_COLORS = {
+    "R": "7d150d", "V": "296d60", "d": "c07f0e", "g": "f3b933", "h": "ffdc7a",
+    "k": "1f1a12", "r": "c42b1c", "s": "cdbd92", "v": "2c7466", "w": "fffdf5",
+}
+LOGO = """
+............hhhhhhhh............
+.........hhhhhhhhhhhhhh.........
+.......hhhhhgggggggghhhhh.......
+.....khhhgggkkkkkkkkggghhhk.....
+....khhhggkkvvvvVVVVkkgghhhk....
+...kkkkkkkkkkkkkVVVVvvkkgghhk...
+...kwwwwwwwwwwwwkVVVvvvvkgghh...
+..kkwRrrrRrRrrkkkkkkkkkkkkkhhk..
+..hkwrrrRrrrRkwwwwwwwwwwwwwkhh..
+.khgkwrrRrrrrkwwwwwwwwwwwwwkghk.
+.khgkwrRrrrRrkwwwwwwwwwwwwwkghk.
+.hhgkwRrrrRrRkwwwwkkkwwwwwwkghh.
+khgkkkwrrrRrrkwwwkkkkkwwwwwkkghk
+khgkvkwrrRrrkwwwwkkkkkwwwwkVkghk
+khgkvkwrRrrrkwwwwwkkkwwwwwkVkghk
+khgkvkwrrRrrkwwkkwkkkwkkwwkVkghk
+khgkVkwrrrRrkwkkkkkkkkkkkwkvkghk
+khgkVVkwRrrrkwkkkkkkkkkkkwkvkghk
+kdgkkVkwrRrrkwwkkwwkwwkkwwkkkgdk
+kkhgkVkwrrRrkwwwwwwkwwwwwwkkghkk
+.khgkvvkwwwwkwwwwwkkkwwwwwkkghk.
+.kdggkvkssskwwwwwwwwwwwwwkkggdk.
+.kkhgkvvkkkkwwwwwwwwwwwwwkkghkk.
+..kdhgkvVVVkwwwwwwwwwwwwwkghdk..
+..kkdggkvvvkssssssssssssskgdkk..
+...kkdggkkvvkkkkkkkkkkkkkgdkk...
+...kkkdhggkkVVVVvvvvkkgghdkkk...
+....kkkddgggkkkkkkkkgggddkkk....
+.....kkkkdddggggggggdddkkkk.....
+.......kkkkkddddddddkkkkk.......
+.........kkkkkkkkkkkkkk.........
+............kkkkkkkk............
+""".split()
+LOGO_SMALL = """
+.....kkkkkk.....
+...kkggggggkk...
+..kkkkkkVVVggk..
+.kkrrrkkkkkkkgk.
+.kkrrkwwwwwwwkk.
+kgkrrkwwkkkwwkgk
+kgkrrkwwkkkwwkgk
+kgkrrkwkkkkkwkgk
+kgkrrkwkkkkkwkgk
+kgksskwwwkwwwkgk
+kkgkkkwwkkkwwkkk
+.kggVkssssssskk.
+.kkggVkkkkkkkkk.
+..kkkggggggkkk..
+...kkkkkkkkkk...
+.....kkkkkk.....
+""".split()
+
+
+def logo_png(art, scale=1, margin=0, background=None):
+    """PNG do logo: cada letra do desenho vira um quadrado de scale pixels."""
+    clear = bytes.fromhex(background + "ff") if background else bytes(4)
+    side = len(art) + margin * 2
+    blank = "." * side
+    raw = b""
+    for row in [blank] * margin + ["." * margin + row + "." * margin for row in art] + [blank] * margin:
+        line = b"".join((clear if c == "." else bytes.fromhex(LOGO_COLORS[c] + "ff")) * scale for c in row)
+        raw += (b"\0" + line) * scale
+
+    def chunk(kind, data):
+        return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
+
+    size = side * scale
+    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", size, size, 8, 6, 0, 0, 0))
+            + chunk(b"IDAT", zlib.compress(raw, 9)) + chunk(b"IEND", b""))
+
+
+def _icon(art):
+    data = base64.b64encode(logo_png(art)).decode()
+    return f'<link rel="icon" type="image/png" sizes="{len(art)}x{len(art)}" href="data:image/png;base64,{data}">'
+
+
+TOUCH_ICON = logo_png(LOGO, scale=5, margin=2, background="17443d")  # atalho na tela inicial do celular
+
 PAGE = (
     '<!doctype html><html lang="pt-BR"><head><meta charset="utf-8">'
     '<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">'
     '<meta name="theme-color" content="#1f1a12">'
-    '<title>Truco Online</title><link rel="icon" href="data:,">'
+    '<title>Truco Online</title>'
+    f'{_icon(LOGO_SMALL)}{_icon(LOGO)}<link rel="apple-touch-icon" href="/apple-touch-icon.png">'
     f"<style>{CSS}</style></head><body>{BODY}<script>{JS}</script></body></html>"
 )
 PAGE_HEADERS = {
     "Content-Security-Policy": (
         f"default-src 'none'; script-src {_csp_hash(JS)}; style-src {_csp_hash(CSS)}; "
-        "img-src data:; font-src data:; connect-src 'self' ws: wss:; base-uri 'none'; "
+        "img-src 'self' data:; font-src data:; connect-src 'self' ws: wss:; base-uri 'none'; "
         "form-action 'none'; frame-ancestors 'none'"),
     "Referrer-Policy": "no-referrer",
     "X-Content-Type-Options": "nosniff",

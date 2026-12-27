@@ -52,5 +52,6 @@ Não é preciso criar variáveis: o Railway define a `PORT` sozinho.
 | `main.py` | O jogo inteiro: regras, bots, servidor e página |
 | `requirements.txt` | Dependência do projeto (`aiohttp`) |
 | `railway.toml` | Configuração do deploy |
+| `logo.png` | Logo em 1024×1024, com fundo transparente |
 
 Os tempos e limites (vez, resposta ao truco, espera por bots, tamanho das mensagens) ficam no começo do `main.py`.
