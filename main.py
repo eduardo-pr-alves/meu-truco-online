@@ -1,9 +1,9 @@
-"""Truco Online: servidor e página no mesmo arquivo.
+"""Damas Online: servidor e página no mesmo arquivo.
 
     python main.py             inicia o site (porta em $PORT, padrão 8080)
-    python main.py --selftest  testa as regras do jogo
+    python main.py --selftest  testa as regras e o bot
 
-Nada é gravado em disco. Hash, mesa e mensagens vivem só na memória e somem
+Nada é gravado em disco. Hash, partida e mensagens vivem só na memória e somem
 quando a partida termina ou o jogador sai. IPs não são lidos nem registrados.
 Como o estado fica na memória, rode apenas uma instância.
 """
@@ -19,7 +19,8 @@ import secrets
 import sys
 import time
 import unicodedata
-from collections import deque
+from collections import Counter, deque
+from concurrent.futures import ThreadPoolExecutor
 
 from aiohttp import WSMsgType, web
 
@@ -27,27 +28,28 @@ from aiohttp import WSMsgType, web
 # Configuração
 # --------------------------------------------------------------------------
 
-TURN_SECONDS = 30        # tempo para jogar ou decidir a mão de onze
-RESPOND_SECONDS = 10     # tempo para responder ao truco
-RECONNECT_SECONDS = 60   # tolerância para quem caiu no meio da partida
-READY_SECONDS = 5        # confirmação automática antes de abrir a mesa
-TRICK_PAUSE = 1.8        # pausa para ver a vaza completa
-HAND_PAUSE = 4.0         # pausa para ver o resultado da mão
-BOT_WAIT = 45            # espera na fila antes de completar a mesa com bots
-BOT_DELAY = (0.9, 2.0)   # quanto um bot "pensa" antes de agir
+TURN_SECONDS = 45        # tempo por jogada; quem estoura perde
+RECONNECT_SECONDS = 30   # tolerância para quem caiu no meio da partida
+READY_SECONDS = 5        # confirmação automática antes de abrir o tabuleiro
+BOT_WAIT = 15            # procura por uma pessoa antes de chamar um bot
+BOT_DELAY = (0.8, 1.6)   # quanto um bot "pensa" antes de jogar
+BOT_DEPTH = 5            # jogadas à frente que o bot calcula (menor = mais fácil)
+BOT_BUDGET = 0.3         # limite de cálculo por jogada, em segundos
 CHAT_LIMIT = 250
 CHAT_HISTORY = 50
 MAX_CONNECTIONS = 2000
 
 # --------------------------------------------------------------------------
-# Regras do truco paulista
+# Regras das damas brasileiras (64 casas)
+#
+# O tabuleiro é uma sequência de 64 casas, linha 0 no topo. Brancas (1) ficam
+# embaixo e sobem; vermelhas (-1) descem. 1 e -1 são pedras, 2 e -2 são damas.
+# Uma jogada é (caminho, capturadas): as casas visitadas e as peças comidas.
 # --------------------------------------------------------------------------
 
-RANKS = "4567QJKA23"     # da mais fraca para a mais forte
-SUITS = "oecp"           # ouros < espadas < copas < paus (só vale na manilha)
-STAKES = [1, 3, 6, 9, 12]
-STAKE_NAMES = {3: "TRUCO!", 6: "SEIS!", 9: "NOVE!", 12: "DOZE!"}
-GOAL = 12
+WHITE, RED = 1, -1
+SYMBOLS = {0: ".", 1: "w", 2: "W", -1: "r", -2: "R"}
+DIRECTIONS = ((-1, -1), (-1, 1), (1, -1), (1, 1))  # as duas primeiras sobem
 
 rng = random.SystemRandom()
 
@@ -56,358 +58,257 @@ class RuleError(Exception):
     """Jogada não permitida; o texto é mostrado ao jogador."""
 
 
-def manilha_for(vira):
-    return RANKS[(RANKS.index(vira[0]) + 1) % len(RANKS)]
+def _ray(square, step):
+    row, col = divmod(square, 8)
+    out = []
+    while 0 <= row + step[0] < 8 and 0 <= col + step[1] < 8:
+        row, col = row + step[0], col + step[1]
+        out.append(row * 8 + col)
+    return tuple(out)
 
 
-def strength(card, manilha):
-    """Força da carta. None é carta coberta, que perde de todas."""
-    if card is None:
-        return -1
-    if card[0] == manilha:
-        return 100 + SUITS.index(card[1])
-    return RANKS.index(card[0])
+RAYS = [tuple(_ray(square, step) for step in DIRECTIONS) for square in range(64)]
 
 
-def trick_winner(table, manilha):
-    """Assento vencedor da vaza, ou None se as duplas empataram."""
-    best = max(strength(card, manilha) for _, card in table)
-    seats = [seat for seat, card in table if strength(card, manilha) == best]
-    return seats[0] if len({seat % 2 for seat in seats}) == 1 else None
+def start_board():
+    board = [0] * 64
+    for square in range(64):
+        row, col = divmod(square, 8)
+        if (row + col) % 2 and row not in (3, 4):
+            board[square] = RED if row < 3 else WHITE
+    return board
 
 
-def hand_winner(tricks):
-    """(decidida?, dupla). Cada vaza é 0, 1 ou None (empate).
+def _captures(board, square, side, king, path, taken, out):
+    """Estende uma captura até não haver mais o que comer.
 
-    Empatou uma vaza, vale quem fez a primeira; empatou a primeira, vale quem
-    fizer a próxima; três empates, ninguém pontua.
+    As peças comidas só saem no fim, então continuam bloqueando o caminho.
     """
-    for team in (0, 1):
-        if tricks.count(team) == 2:
-            return True, team
-    won = [team for team in tricks if team is not None]
-    if len(tricks) >= 2 and won and None in tricks:
-        return True, won[0]
-    return len(tricks) == 3, None
+    extended = False
+    for ray in RAYS[square]:
+        if king:
+            index = 0
+            while index < len(ray) and not board[ray[index]]:
+                index += 1
+        else:
+            index = 0
+        if index + 1 >= len(ray):
+            continue
+        victim = ray[index]
+        if board[victim] * side >= 0 or victim in taken:
+            continue
+        for landing in ray[index + 1:]:
+            if board[landing]:
+                break
+            extended = True
+            _captures(board, landing, side, king, path + (landing,),
+                      taken + (victim,), out)
+            if not king:
+                break
+    if taken and not extended:
+        out.append((path, taken))
+
+
+def legal_moves(board, side):
+    """Jogadas permitidas. Capturar é obrigatório, e sempre o maior número."""
+    captures = []
+    board = list(board)
+    for square, piece in enumerate(board):
+        if piece * side > 0:
+            board[square] = 0
+            _captures(board, square, side, abs(piece) == 2, (square,), (), captures)
+            board[square] = piece
+    if captures:
+        most = max(len(taken) for _, taken in captures)
+        return [move for move in captures if len(move[1]) == most]
+    moves = []
+    for square, piece in enumerate(board):
+        if piece * side <= 0:
+            continue
+        if abs(piece) == 2:
+            for ray in RAYS[square]:
+                for landing in ray:
+                    if board[landing]:
+                        break
+                    moves.append(((square, landing), ()))
+        else:
+            for ray in RAYS[square][:2] if side == WHITE else RAYS[square][2:]:
+                if ray and not board[ray[0]]:
+                    moves.append(((square, ray[0]), ()))
+    return moves
+
+
+def distinct(moves):
+    """Junta caminhos diferentes que dão no mesmo resultado."""
+    return list({(path[0], path[-1], frozenset(taken)): (path, taken)
+                 for path, taken in moves}.values())
+
+
+def apply_move(board, move):
+    """Novo tabuleiro. A pedra só vira dama se a jogada termina na última linha."""
+    path, taken = move
+    board = list(board)
+    piece = board[path[0]]
+    board[path[0]] = 0
+    for square in taken:
+        board[square] = 0
+    if piece == WHITE and path[-1] < 8 or piece == RED and path[-1] >= 56:
+        piece *= 2
+    board[path[-1]] = piece
+    return board
+
+
+# Finais (damas, pedras) de cada lado que empatam após 5 lances de cada um.
+SHORT_ENDINGS = {frozenset(pair) for pair in (
+    [(2, 0)], [(2, 0), (1, 0)], [(2, 0), (1, 1)], [(1, 0)], [(1, 0), (1, 1)])}
 
 
 class Game:
-    """Partida completa, sem rede nem relógio. Assentos 0 e 2 contra 1 e 3.
-
-    Fases: play, respond (truco pedido), eleven (mão de onze),
-    trick_end, hand_end e over.
-    """
+    """Partida completa, sem rede nem relógio."""
 
     def __init__(self):
-        self.score = [0, 0]
-        self.dealer = rng.randrange(4)
-        self.event = {"n": 0}
-        self.winner = None
-        self.forfeit_seat = None
-        self.deal()
+        self.board = start_board()
+        self.turn = WHITE
+        self.ply = 0
+        self.last = None        # (lado, caminho, capturadas)
+        self.winner = None      # 1, -1 ou 0 (empate)
+        self.why = None
+        self.quiet = 0          # lances seguidos só de dama, sem captura
+        self.ending = 0         # lances dentro de um dos finais curtos
+        self.material = None
+        self.seen = Counter([(tuple(self.board), self.turn)])
+        self.moves = legal_moves(self.board, self.turn)
 
-    def deal(self):
-        deck = [rank + suit for rank in RANKS for suit in SUITS]
-        rng.shuffle(deck)
-        # Posições fixas: carta jogada vira False, e as outras não se movem.
-        self.hands = [[deck.pop() for _ in range(3)] for _ in range(4)]
-        self.vira = deck.pop()
-        self.manilha = manilha_for(self.vira)
-        self.leader = self.turn = (self.dealer + 1) % 4
-        self.table = []
-        self.tricks = []
-        self.trick_seat = None
-        self.stake = 1
-        self.pending = None       # valor pedido, aguardando resposta
-        self.asker = None         # assento que pediu
-        self.raised_by = None     # última dupla que aumentou
-        self.result = None
-        at_eleven = [team for team in (0, 1) if self.score[team] == GOAL - 1]
-        self.special = bool(at_eleven)
-        self.blind = len(at_eleven) == 2
-        self.eleven_team = at_eleven[0] if len(at_eleven) == 1 else None
-        self.phase = "play" if self.eleven_team is None else "eleven"
-
-    def say(self, seat, text):
-        self.event = {"n": self.event["n"] + 1, "seat": seat, "text": text}
-
-    # --- o que cada um pode fazer ---
-
-    def next_stake(self, value):
-        index = STAKES.index(value) + 1
-        return STAKES[index] if index < len(STAKES) else None
-
-    def can_ask(self, seat):
-        return (self.phase == "play" and self.turn == seat and not self.special
-                and self.raised_by != seat % 2
-                and self.next_stake(self.stake) is not None)
-
-    def can_cover(self, seat):
-        return (self.phase == "play" and self.turn == seat
-                and len(self.tricks) > 0 and not self.blind)
-
-    def must_respond(self, seat):
-        return self.phase == "respond" and seat % 2 != self.asker % 2
-
-    def must_decide_eleven(self, seat):
-        return self.phase == "eleven" and seat % 2 == self.eleven_team
-
-    # --- ações ---
-
-    def play(self, seat, slot, covered=False):
-        if self.phase != "play" or self.turn != seat:
+    def play(self, side, path):
+        if self.winner is not None or side != self.turn:
             raise RuleError("Não é a sua vez.")
-        if type(slot) is not int or not 0 <= slot < 3 or not self.hands[seat][slot]:
-            raise RuleError("Carta inválida.")
-        if covered and not self.can_cover(seat):
-            raise RuleError("Só dá para cobrir a partir da segunda vaza.")
-        card = self.hands[seat][slot]
-        self.hands[seat][slot] = False
-        self.table.append((seat, None if covered else card))
-        if len(self.table) < 4:
-            self.turn = (seat + 1) % 4
-            return
-        self.trick_seat = trick_winner(self.table, self.manilha)
-        self.tricks.append(None if self.trick_seat is None else self.trick_seat % 2)
-        self.phase = "trick_end"
+        move = next((m for m in self.moves if list(m[0]) == path), None)
+        if move is None:
+            raise RuleError("Essa jogada não é permitida.")
+        man = abs(self.board[path[0]]) == 1
+        self.board = apply_move(self.board, move)
+        self.last = (side, *move)
+        self.ply += 1
+        self.turn = -side
+        self.moves = legal_moves(self.board, self.turn)
+        self.seen[tuple(self.board), self.turn] += 1
+        self.quiet = 0 if man or move[1] else self.quiet + 1
+        material = frozenset((self.board.count(2 * s), self.board.count(s))
+                             for s in (WHITE, RED))
+        self.ending = self.ending + 1 if material == self.material else 0
+        self.material = material if material in SHORT_ENDINGS else None
+        if not self.moves:
+            left = any(piece * self.turn > 0 for piece in self.board)
+            self.end(side, "blocked" if left else "captured")
+        elif self.seen[tuple(self.board), self.turn] == 3:
+            self.end(0, "repetition")
+        elif self.quiet >= 40:
+            self.end(0, "quiet")
+        elif self.ending >= 10:
+            self.end(0, "ending")
 
-    def ask(self, seat):
-        if not self.can_ask(seat):
-            raise RuleError("Você não pode aumentar agora.")
-        self._raise_to(seat, self.next_stake(self.stake))
+    def end(self, winner, why):
+        self.winner, self.why, self.moves = winner, why, []
 
-    def _raise_to(self, seat, value):
-        self.pending = value
-        self.asker = seat
-        self.raised_by = seat % 2
-        self.phase = "respond"
-        self.say(seat, STAKE_NAMES[value])
-
-    def respond(self, seat, answer):
-        if self.must_decide_eleven(seat):
-            if answer == "accept":
-                self.stake = 3
-                self.phase = "play"
-                self.say(seat, "Vamos jogar!")
-            elif answer == "run":
-                self.say(seat, "Corremos!")
-                self._end_hand(1 - seat % 2, 1, "run")
-            else:
-                raise RuleError("Na mão de onze não se pede truco.")
-            return
-        if not self.must_respond(seat):
-            raise RuleError("Não há nada para você responder.")
-        if answer == "accept":
-            self.stake, self.pending = self.pending, None
-            self.phase = "play"
-            self.say(seat, "Desce!")
-        elif answer == "run":
-            self.say(seat, "Corri!")
-            self._end_hand(self.asker % 2, self.stake, "run")
-        elif answer == "raise":
-            higher = self.next_stake(self.pending)
-            if higher is None:
-                raise RuleError("Já está valendo doze.")
-            self.stake = self.pending
-            self._raise_to(seat, higher)
-        else:
-            raise RuleError("Resposta inválida.")
-
-    def timeout(self):
-        """Tempo esgotado: joga a carta mais fraca, ou corre."""
-        if self.phase == "play":
-            seat, hand = self.turn, self.hands[self.turn]
-            slots = [slot for slot in range(3) if hand[slot]]
-            if self.blind:
-                slot = rng.choice(slots)
-            else:
-                slot = min(slots, key=lambda s: strength(hand[s], self.manilha))
-            self.play(seat, slot)
-        elif self.phase == "respond":
-            self.respond((self.asker + 1) % 4, "run")
-        elif self.phase == "eleven":
-            self.respond(self.eleven_team, "run")
-
-    def advance(self):
-        """Segue o jogo depois das pausas de fim de vaza e de mão."""
-        if self.phase == "trick_end":
-            decided, team = hand_winner(self.tricks)
-            if decided:
-                self._end_hand(team, self.stake if team is not None else 0,
-                               "won" if team is not None else "tie")
-                return
-            # No empate, quem abriu a vaza abre a próxima.
-            if self.trick_seat is not None:
-                self.leader = self.trick_seat
-            self.turn = self.leader
-            self.table = []
-            self.trick_seat = None
-            self.phase = "play"
-        elif self.phase == "hand_end":
-            self.dealer = (self.dealer + 1) % 4
-            self.deal()
-
-    def _end_hand(self, team, points, why):
-        self.pending = None
-        self.result = {"team": team, "points": points, "why": why}
-        if team is not None:
-            self.score[team] = min(GOAL, self.score[team] + points)
-            if self.score[team] == GOAL:
-                self.winner = team
-                self.phase = "over"
-                return
-        self.phase = "hand_end"
-
-    def forfeit(self, seat):
-        self.forfeit_seat = seat
-        self.winner = 1 - seat % 2
-        self.pending = None
-        self.phase = "over"
-
-    # --- visão de um jogador: nunca inclui cartas que ele não pode ver ---
-
-    def view(self, seat):
-        team = seat % 2
-        hand = [("back" if self.blind else card) if card else None
-                for card in self.hands[seat]]
-        higher = None
-        if self.can_ask(seat):
-            higher = self.next_stake(self.stake)
-        elif self.must_respond(seat):
-            higher = self.next_stake(self.pending)
-        partner = None
-        if self.must_decide_eleven(seat):
-            partner = self.hands[(seat + 2) % 4]
+    def view(self, side):
         return {
-            "seat": seat,
-            "phase": self.phase,
-            "score": [self.score[team], self.score[1 - team]],
-            "stake": self.stake,
-            "pending": self.pending,
-            "asker": self.asker,
-            "vira": self.vira,
-            "manilha": self.manilha,
-            "hand": hand,
-            "partnerHand": partner,
-            "counts": [sum(1 for card in h if card) for h in self.hands],
-            "table": [{"seat": s, "card": c or "back"} for s, c in self.table],
-            "trickSeat": self.trick_seat,
-            "tricks": [None if t is None else ("us" if t == team else "them")
-                       for t in self.tricks],
-            "turn": self.turn,
-            "dealer": self.dealer,
-            "blind": self.blind,
-            "special": self.special,
-            "canAsk": self.can_ask(seat),
-            "canCover": self.can_cover(seat),
-            "mustRespond": self.must_respond(seat),
-            "mustDecide": self.must_decide_eleven(seat),
-            "higher": higher,
-            "result": self.result and {
-                "side": None if self.result["team"] is None
-                else ("us" if self.result["team"] == team else "them"),
-                "points": self.result["points"],
-                "why": self.result["why"],
-            },
-            "won": None if self.winner is None else self.winner == team,
-            "forfeitSeat": self.forfeit_seat,
-            "event": self.event,
+            "board": board_text(self.board),
+            "side": "w" if side == WHITE else "r",
+            "myTurn": self.winner is None and self.turn == side,
+            "ply": self.ply,
+            "moves": [{"path": path, "taken": taken} for path, taken in self.moves]
+            if self.turn == side else [],
+            "last": self.last and {"mine": self.last[0] == side,
+                                   "path": self.last[1], "taken": self.last[2]},
+            "result": None if self.winner is None else
+            {0: "draw", side: "win"}.get(self.winner, "lose"),
+            "why": self.why,
         }
 
 
+def board_text(board):
+    return "".join(SYMBOLS[piece] for piece in board)
+
+
 # --------------------------------------------------------------------------
-# Bots: decidem só com Game.view(), o mesmo que uma pessoa veria no assento
+# Bot: busca alfa-beta com limite de profundidade e de tempo
 # --------------------------------------------------------------------------
 
 BOT_NAMES = ["Bot Zeca", "Bot Dita", "Bot Tião", "Bot Lia", "Bot Juca", "Bot Nair"]
-CARD_ODDS = {"3": .72, "2": .58, "A": .45, "K": .33, "J": .24, "Q": .16}
 
 
-def card_odds(card, manilha):
-    """Chance aproximada de a carta ganhar uma vaza."""
-    if card[0] == manilha:
-        return .9 + .033 * SUITS.index(card[1])
-    return CARD_ODDS.get(card[0], .08)
+class OutOfTime(Exception):
+    pass
 
 
-def bot_odds(view):
-    """Chance aproximada de a dupla ganhar a mão."""
-    if view["blind"]:
-        return .5
-    seat, manilha, tricks = view["seat"], view["manilha"], view["tricks"]
-    cards = [card for card in view["hand"] if card]
-    cards += [entry["card"] for entry in view["table"]
-              if entry["seat"] % 2 == seat % 2 and entry["card"] != "back"]
-    cards += view["partnerHand"] or []
-    top = sorted((card_odds(card, manilha) for card in cards), reverse=True)
-    a, b = (top + [0, 0])[:2]
-    if len(tricks) == 2:
-        # Última vaza: se a carta deles já ganha das nossas, sobra pouco.
-        theirs = [strength(entry["card"], manilha) for entry in view["table"]
-                  if entry["seat"] % 2 != seat % 2 and entry["card"] != "back"]
-        ours = [strength(card, manilha) for card in cards]
-        if theirs and max(theirs) > max(ours, default=-1):
-            a *= .2
-    if len(tricks) == 2 or tricks == [None]:
-        return 1 - (1 - a) * .78
-    if tricks == ["us"]:
-        return 1 - (1 - a) * (1 - b * .6) * .75
-    if tricks == ["them"]:
-        return a * b + .25 * (a * (1 - b) + b * (1 - a))
-    return min(.97, a * b + .45 * (a * (1 - b) + b * (1 - a)) + .12)
+def _square_values():
+    """Quanto vale cada peça em cada casa, do ponto de vista das brancas."""
+    values = {piece: [0] * 64 for piece in SYMBOLS}
+    for square in range(64):
+        row, col = divmod(square, 8)
+        center = 3 if 2 <= col <= 5 else 0
+        home = 8 if row == 7 else 0            # segura a última linha
+        values[1][square] = 100 + (7 - row) * 3 + center + home
+        values[2][square] = 320 + center * 2
+        values[-1][63 - square] = -values[1][square]
+        values[-2][63 - square] = -values[2][square]
+    return values
 
 
-def bot_card(view):
-    """(posição, coberta?) da carta que o bot joga."""
-    slots = [slot for slot in range(3) if view["hand"][slot]]
-    if view["blind"]:
-        return rng.choice(slots), False
-    seat, manilha, tricks = view["seat"], view["manilha"], view["tricks"]
-    power = {slot: strength(view["hand"][slot], manilha) for slot in slots}
-    slots.sort(key=power.get)
-    weakest, strongest = slots[0], slots[-1]
-    table = [(entry["seat"], None if entry["card"] == "back" else entry["card"])
-             for entry in view["table"]]
-    if not table or tricks == [None] or tricks == [None, None]:
-        return strongest, False
-    best = {side: max((strength(card, manilha) for s, card in table
-                       if (s % 2 == seat % 2) == (side == "us")), default=-1)
-            for side in ("us", "them")}
-    last = len(table) == 3
-    # Com a primeira vaza ganha, empatar já basta.
-    margin = 0 if tricks[:1] == ["us"] else 1
-    if best["us"] >= best["them"] + margin and (last or best["us"] >= RANKS.index("3")):
-        return weakest, view["canCover"] and rng.random() < .4
-    enough = [slot for slot in slots
-              if power[slot] >= max(best["them"] + margin, best["us"] if not last else -1)]
-    if not enough:
-        return weakest, False
-    if last:
-        return enough[0], False
-    # Ainda faltam adversários: usa ao menos um ás, se tiver.
-    firm = [slot for slot in enough if power[slot] >= RANKS.index("A")]
-    return (firm or enough[-1:])[0], False
+VALUES = _square_values()
 
 
-def bot_move(view):
-    """Ação do bot: ("play", posição, coberta), ("ask",) ou ("respond", resposta)."""
-    odds = bot_odds(view)
-    if view["mustDecide"]:
-        return "respond", "accept" if odds > .5 else "run"
-    if view["mustRespond"]:
-        # Aceitar compensa acima deste ponto; a folga cobre a força de quem pediu.
-        fair = (1 - view["stake"] / view["pending"]) / 2 + .13
-        if view["higher"] and odds > .85 and rng.random() < .5:
-            return "respond", "raise"
-        return "respond", "accept" if odds + rng.uniform(-.08, .08) > fair else "run"
-    if view["canAsk"] and view["score"][0] + view["stake"] < GOAL:
-        if rng.random() < (.65 if odds > .74 else .03):
-            return ("ask",)
-    return ("play", *bot_card(view))
+def evaluate(board, side):
+    return side * sum(VALUES[piece][square] for square, piece in enumerate(board) if piece)
+
+
+def _search(board, side, depth, alpha, beta, deadline):
+    if time.monotonic() > deadline:
+        raise OutOfTime
+    moves = distinct(legal_moves(board, side))
+    if not moves:
+        return -10000 - depth
+    # Não para no meio de uma troca: captura não gasta profundidade.
+    if depth <= 0 and not moves[0][1]:
+        return evaluate(board, side)
+    for move in moves:
+        score = -_search(apply_move(board, move), -side,
+                         depth if move[1] else depth - 1, -beta, -alpha, deadline)
+        if score >= beta:
+            return score
+        alpha = max(alpha, score)
+    return alpha
+
+
+def choose_move(board, side, seen=(), depth=None, budget=None):
+    """Caminho da jogada escolhida pelo bot."""
+    depth = BOT_DEPTH if depth is None else depth
+    deadline = time.monotonic() + (BOT_BUDGET if budget is None else budget)
+    moves = distinct(legal_moves(board, side))
+    rng.shuffle(moves)  # varia entre jogadas equivalentes
+    best = moves[0]
+    if len(moves) == 1:
+        return list(best[0])
+    try:
+        for level in range(1, depth + 1):
+            alpha, choice = -99999, best
+            for move in moves:
+                after = apply_move(board, move)
+                score = -_search(after, -side, level - 1, -99999, -alpha, deadline)
+                if (tuple(after), -side) in seen:
+                    score = min(score, score // 2)  # ganhando, evita repetir
+                if score > alpha:
+                    alpha, choice = score, move
+            best = choice
+            moves.remove(best)
+            moves.insert(0, best)
+    except OutOfTime:
+        pass
+    return list(best[0])
 
 
 # --------------------------------------------------------------------------
-# Jogadores, fila e mesas (tudo síncrono, dentro do mesmo event loop)
+# Jogadores, fila e partidas (tudo síncrono, dentro do mesmo event loop)
 # --------------------------------------------------------------------------
 
 HASH_ALPHABET = "ABCDEFGHJKMNPQRSTUVWXYZ23456789"  # sem 0/O e 1/I/L
@@ -477,7 +378,7 @@ class Player:
         self.conn = None
         self.match = None
         self.room = None
-        self.seat = None
+        self.side = None
         self.drop_timer = None
         self.joined = None
         self.chat_bucket = Bucket(1, 4)
@@ -518,7 +419,6 @@ class Lobby:
 
     def connect(self, conn, token):
         player = self.players.get(token) if isinstance(token, str) else None
-        resumed = player is not None
         if player is None:
             player = self.new_player()
         elif player.conn is not None:
@@ -527,7 +427,7 @@ class Lobby:
                 self.leave(player)
         player.conn = conn
         player.send({"t": "welcome", "tag": player.tag, "token": player.token,
-                     "inGame": player.room is not None, "resumed": resumed})
+                     "inGame": player.room is not None})
         if player.room is not None:
             player.room.reconnected(player)
         return player
@@ -549,8 +449,8 @@ class Lobby:
         self.queue.append(player)
         self.update()
 
-    def join_bots(self, player):
-        """Mesa na hora, só com bots."""
+    def join_bot(self, player):
+        """Partida na hora, contra um bot."""
         if player.room or player.match:
             return
         self.leave(player)
@@ -566,31 +466,27 @@ class Lobby:
             self.update()
 
     def update(self):
-        while len(self.queue) >= 4:
-            group, self.queue = self.queue[:4], self.queue[4:]
-            Match(self, group)
+        while len(self.queue) >= 2:
+            pair, self.queue = self.queue[:2], self.queue[2:]
+            Match(self, pair)
         if self.bot_timer is not None:
             self.bot_timer.cancel()
             self.bot_timer = None
-        if not self.queue:
-            return
-        # Conta a partir de quem está esperando há mais tempo.
-        oldest = min(player.joined for player in self.queue)
-        left = max(0, oldest + BOT_WAIT - time.monotonic())
-        self.bot_timer = asyncio.get_running_loop().call_later(left, self.fill)
-        for player in self.queue:
-            player.send({"t": "queue", "n": len(self.queue), "left": round(left)})
+        for player in self.queue:  # no máximo uma pessoa
+            left = max(0, player.joined + BOT_WAIT - time.monotonic())
+            self.bot_timer = asyncio.get_running_loop().call_later(
+                left, self.give_bot, player)
+            player.send({"t": "queue", "left": round(left)})
 
-    def fill(self):
-        """Espera esgotada: quem está na fila joga, e bots completam a mesa."""
-        group, self.queue = self.queue, []
+    def give_bot(self, player):
+        """Ninguém apareceu a tempo: joga contra um bot."""
+        self.queue.remove(player)
         self.update()
-        if group:
-            Match(self, group)
+        Match(self, [player])
 
 
 class Match:
-    """Confere se todos ainda respondem antes de abrir a mesa."""
+    """Confere se todos ainda respondem antes de abrir o tabuleiro."""
 
     def __init__(self, lobby, players):
         self.lobby = lobby
@@ -598,7 +494,6 @@ class Match:
         self.waiting = set(players)
         for player in players:
             player.match = self
-            player.send({"t": "queue", "n": 4})
             player.send({"t": "check"})
         self.timer = asyncio.get_running_loop().call_later(READY_SECONDS, self.expire)
 
@@ -618,7 +513,7 @@ class Match:
                 player.conn.close(4002)
 
     def cancel(self, gone):
-        """Os que ficaram voltam para o começo da fila."""
+        """Quem ficou volta para o começo da fila."""
         self.timer.cancel()
         for player in self.players:
             player.match = None
@@ -627,82 +522,71 @@ class Match:
 
 
 class Room:
+    # Uma thread só: os bots dividem o processador sem travar o servidor.
+    pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="bot")
+    thinking = 0
+
     def __init__(self, lobby, players):
         self.lobby = lobby
-        names = rng.sample(BOT_NAMES, 4 - len(players))
-        self.players = list(players) + [Bot(name) for name in names]
+        self.players = list(players)
+        if len(self.players) == 1:
+            self.players.append(Bot(rng.choice(BOT_NAMES)))
         rng.shuffle(self.players)
-        for seat, player in enumerate(self.players):
-            player.room, player.seat = self, seat
+        for side, player in zip((WHITE, RED), self.players):
+            player.room, player.side = self, side
         self.game = Game()
         self.chat = deque(maxlen=CHAT_HISTORY)
         self.timer = None
-        self.bot_timer = None
+        self.bot_task = None
         self.deadline = None
-        self.limit = TURN_SECONDS
         self.step()
 
     # --- andamento ---
 
-    def act(self, player, action, *args):
+    def play(self, player, path, ply):
+        if ply != self.game.ply:
+            return  # clique que chegou atrasado
         try:
-            action(player.seat, *args)
+            self.game.play(player.side, path)
         except RuleError as error:
             player.send({"t": "error", "text": str(error)})
+            self.send_state(player)
         else:
             self.step()
 
     def step(self):
-        """Depois de cada mudança: agenda o próximo prazo e avisa a mesa."""
+        """Depois de cada mudança: reinicia o relógio e avisa os dois."""
         if self.timer is not None:
             self.timer.cancel()
             self.timer = None
         self.deadline = None
-        phase = self.game.phase
-        if phase != "over":
-            if phase == "trick_end":
-                delay, action = TRICK_PAUSE, self.game.advance
-            elif phase == "hand_end":
-                delay, action = HAND_PAUSE, self.game.advance
-            else:
-                delay = RESPOND_SECONDS if phase == "respond" else TURN_SECONDS
-                action = self.game.timeout
-                self.limit = delay
-                self.deadline = time.monotonic() + delay
+        if self.game.winner is None:
+            self.deadline = time.monotonic() + TURN_SECONDS
             self.timer = asyncio.get_running_loop().call_later(
-                delay, self.tick, action)
-        self.plan_bot()
+                TURN_SECONDS, self.finish, -self.game.turn, "time")
+            mover = next(p for p in self.players if p.side == self.game.turn)
+            if mover.bot:
+                self.bot_task = asyncio.create_task(self.run_bot(mover))
         self.broadcast()
-        if phase == "over":
+        if self.game.winner is not None:
             self.close()
 
-    def tick(self, action):
-        action()
+    def finish(self, winner, why):
+        self.game.end(winner, why)
         self.step()
 
-    def plan_bot(self):
-        """Agenda a ação do bot da vez, se houver um."""
-        if self.bot_timer is not None:
-            self.bot_timer.cancel()
-            self.bot_timer = None
-        game = self.game
-        if game.phase == "play":
-            seats = [game.turn]
-        else:
-            seats = [seat for seat in range(4)
-                     if game.must_respond(seat) or game.must_decide_eleven(seat)]
-            # Truco e mão de onze quem responde é a pessoa da dupla, se houver.
-            if any(not self.players[s].bot and self.players[s].online for s in seats):
-                return
-        seats = [seat for seat in seats if self.players[seat].bot]
-        if seats:
-            self.bot_timer = asyncio.get_running_loop().call_later(
-                rng.uniform(*BOT_DELAY), self.run_bot, rng.choice(seats))
-
-    def run_bot(self, seat):
-        action, *args = bot_move(self.game.view(seat))
-        getattr(self.game, action)(seat, *args)
-        self.step()
+    async def run_bot(self, bot):
+        started, delay, ply = time.monotonic(), rng.uniform(*BOT_DELAY), self.game.ply
+        Room.thinking += 1
+        try:
+            path = await asyncio.get_running_loop().run_in_executor(
+                Room.pool, choose_move, tuple(self.game.board), bot.side,
+                set(self.game.seen), None, BOT_BUDGET / Room.thinking)
+        finally:
+            Room.thinking -= 1
+        await asyncio.sleep(max(0, started + delay - time.monotonic()))
+        if self.game.winner is None and self.game.ply == ply:
+            self.play(bot, path, ply)
 
     def broadcast(self):
         for player in self.players:
@@ -710,22 +594,24 @@ class Room:
                 self.send_state(player)
 
     def send_state(self, player):
-        view = self.game.view(player.seat)
-        view["t"] = "state"
-        view["players"] = [{"tag": p.tag, "online": p.online, "bot": p.bot}
-                           for p in self.players]
-        view["limit"] = self.limit
-        view["left"] = (None if self.deadline is None
-                        else max(0, round(self.deadline - time.monotonic(), 1)))
+        rival = next(p for p in self.players if p is not player)
+        view = self.game.view(player.side)
+        view.update({
+            "t": "state",
+            "rival": {"tag": rival.tag, "online": rival.online, "bot": rival.bot},
+            "limit": TURN_SECONDS,
+            "left": None if self.deadline is None
+            else max(0, round(self.deadline - time.monotonic(), 1)),
+        })
         player.send(view)
 
     def close(self):
-        """Fim: a mesa e o chat deixam de existir."""
+        """Fim: a partida e o chat deixam de existir."""
         for player in self.players:
             if player.drop_timer is not None:
                 player.drop_timer.cancel()
                 player.drop_timer = None
-            player.room = player.seat = None
+            player.room = player.side = None
             if player.conn is None:
                 self.lobby.forget(player)
         self.chat.clear()
@@ -733,30 +619,25 @@ class Room:
     # --- entradas e saídas ---
 
     def leave(self, player):
-        self.game.forfeit(player.seat)
-        self.step()
+        self.finish(-player.side, "left")
 
     def disconnected(self, player):
         player.drop_timer = asyncio.get_running_loop().call_later(
             RECONNECT_SECONDS, self.leave, player)
-        self.plan_bot()  # se só sobrou o bot na dupla, ele passa a responder
         self.broadcast()
 
     def reconnected(self, player):
         if player.drop_timer is not None:
             player.drop_timer.cancel()
             player.drop_timer = None
-        self.plan_bot()
         self.broadcast()
-        for scope, author, text in self.chat:
-            if scope == "all" or author.seat % 2 == player.seat % 2:
-                player.send({"t": "chat", "scope": scope,
-                             "tag": author.tag, "text": text})
+        for author, text in self.chat:
+            player.send({"t": "chat", "tag": author.tag, "text": text})
 
     # --- chat ---
 
-    def talk(self, player, scope, text):
-        if scope not in ("all", "team") or not isinstance(text, str):
+    def talk(self, player, text):
+        if not isinstance(text, str):
             return
         text = "".join(c for c in text if unicodedata.category(c) not in
                        ("Cc", "Cs", "Zl", "Zp") and c not in "\u202a\u202b\u202c"
@@ -771,11 +652,9 @@ class Room:
             player.send({"t": "error", "text": "Calma! Espere um pouco para mandar outra."})
             return
         text = BAD_WORDS.sub(lambda m: "*" * len(m.group()), text)
-        self.chat.append((scope, player, text))
+        self.chat.append((player, text))
         for other in self.players:
-            if scope == "all" or other.seat % 2 == player.seat % 2:
-                other.send({"t": "chat", "scope": scope,
-                            "tag": player.tag, "text": text})
+            other.send({"t": "chat", "tag": player.tag, "text": text})
 
 
 # --------------------------------------------------------------------------
@@ -790,8 +669,8 @@ def handle_message(lobby, player, data):
     kind = data.get("t")
     if kind == "join":
         lobby.join(player)
-    elif kind == "bots":
-        lobby.join_bots(player)
+    elif kind == "bot":
+        lobby.join_bot(player)
     elif kind == "leave":
         lobby.leave(player)
     elif kind == "ready":
@@ -799,15 +678,10 @@ def handle_message(lobby, player, data):
             player.match.ready(player)
     elif player.room is None:
         return
-    elif kind == "play":
-        player.room.act(player, player.room.game.play,
-                        data.get("slot"), data.get("covered") is True)
-    elif kind == "ask":
-        player.room.act(player, player.room.game.ask)
-    elif kind == "respond":
-        player.room.act(player, player.room.game.respond, data.get("answer"))
+    elif kind == "move":
+        player.room.play(player, data.get("path"), data.get("ply"))
     elif kind == "chat":
-        player.room.talk(player, data.get("scope"), data.get("text"))
+        player.room.talk(player, data.get("text"))
 
 
 def parse(message):
@@ -885,10 +759,11 @@ def make_app():
 CSS = r"""
 @font-face { font-family: Pixel; src: url(data:font/woff2;base64,@FONT@) format("woff2"); }
 :root {
-  --floor: #123f39; --enamel: #f3b933; --enamel-dark: #c07f0e; --enamel-lite: #ffdc7a;
+  --floor: #123f39; --enamel: #f3b933; --enamel-dark: #c07f0e;
   --paper: #fff8e6; --paper-dark: #cdbb8e; --ink: #1f1a12; --soft: #6a5f4b;
   --red: #c42d1e; --red-dark: #84190f; --blue: #1b5c94; --blue-dark: #0f3a61;
-  --p: 4px; --cw: clamp(40px, min(12.8vw, 8.3vh), 116px);
+  --light: #f3dc9b; --dark: #2c7466; --p: 4px;
+  --board: min(100vw - 32px, 100dvh - 246px);
 }
 * { box-sizing: border-box; margin: 0; }
 [hidden] { display: none !important; }
@@ -903,7 +778,7 @@ button:focus-visible, input:focus-visible { outline: var(--p) solid #fff; outlin
 h1, h2, b, strong { font-weight: 400; }
 
 /* moldura de pixels: quatro sombras deslocadas deixam os cantos chanfrados */
-.btn, .mode, .card, .table, .bubble, .banner, .name, .backs i, .slots i, #chat-box, #over > div, #toast, .lesson, .step {
+.btn, .mode, .board, .strip, #chat-box, #over > div, #toast, .lesson, .step, .radar {
   --line: var(--ink);
   --frame: 0 calc(var(--p) * -1) var(--line), 0 var(--p) var(--line),
     calc(var(--p) * -1) 0 var(--line), var(--p) 0 var(--line);
@@ -914,159 +789,96 @@ h1, h2, b, strong { font-weight: 400; }
 .btn:hover:enabled, .mode:hover:enabled { filter: brightness(1.08); }
 .btn:active:enabled { padding: 10px 20px 6px; box-shadow: var(--frame), inset 0 var(--p) var(--shade); }
 .btn.hot { background: var(--red); color: #fff; --shade: var(--red-dark); }
-.btn[aria-pressed=true] { background: var(--blue); color: #fff; --shade: var(--blue-dark); }
 .btn:disabled { opacity: .5; cursor: default; }
 
-/* menu, fila e tutorial */
+/* menu, busca e tutorial */
 .screen { height: 100dvh; overflow: auto; display: grid; place-items: center; padding: 28px 24px; }
 .panel { width: min(620px, 100%); }
-.hero { display: flex; gap: 14px; margin-bottom: 18px; --cw: clamp(56px, 10vh, 104px); }
-.hero .card { animation: bob 1.6s steps(2) infinite; }
-.hero .card:nth-child(even) { animation-delay: -.8s; }
+.panel > * { min-width: 0; }
+.hero { display: flex; gap: 10px; margin-bottom: 20px; }
+.hero svg { flex: 0 1 clamp(52px, 9.5vh, 96px); min-width: 0; animation: bob 1.6s steps(2) infinite; }
+.hero svg:nth-child(even) { animation-delay: -.8s; }
 @keyframes bob { 50% { transform: translateY(calc(var(--p) * -2)); } }
-h1 { font-size: clamp(6rem, 34vw, 11rem); line-height: .72; margin: 0 0 1.4rem; color: var(--enamel); text-transform: uppercase;
+h1 { font-size: clamp(5.6rem, 32vw, 10.4rem); line-height: .72; margin: 0 0 1.4rem; color: var(--enamel); text-transform: uppercase;
   text-shadow: 4px 4px var(--red), 8px 8px var(--red-dark), 12px 12px var(--ink); }
 .lead { margin: 0 0 1.2rem; font-size: 1.3rem; }
 .modes { display: grid; gap: 18px; }
-.mode { text-align: left; padding: 12px 18px 16px; background: var(--enamel); color: var(--ink); font-size: 1.1rem;
+.mode { text-align: left; padding: 14px 18px 18px; background: var(--enamel); color: var(--ink); font-size: 1.1rem;
   --shade: var(--enamel-dark); box-shadow: var(--frame), inset 0 calc(var(--p) * -1) var(--shade); }
-.mode strong { display: block; font-size: 1.9rem; line-height: 1; }
+.mode strong { display: block; font-size: 2.1rem; line-height: 1; }
 .mode.alt { background: var(--paper); --shade: var(--paper-dark); }
 .mode.learn { background: var(--blue); color: #fff; --shade: var(--blue-dark); }
-.mode:disabled { background: #0c2b27; color: #b9cdc5; cursor: default; box-shadow: var(--frame); }
 .note { margin: 1.2rem 0; color: #cfe0d8; }
 .tag-big { font-size: 4.4rem; line-height: 1; color: var(--enamel); text-shadow: 4px 4px var(--ink); }
-.slots { display: flex; gap: 18px; margin: 1.4rem 0 1rem; }
-.slots i { width: 76px; height: 108px; background: #0c2b27; }
-.slots i.on, .card.back, .backs i { background: conic-gradient(var(--red) 25%, var(--red-dark) 0 50%, var(--red) 0 75%, var(--red-dark) 0) 0 0 / calc(var(--p) * 4) calc(var(--p) * 4); }
-.slots i.on, .card.back { border: var(--p) solid var(--paper); }
-.queue-acts, .nav { display: flex; flex-wrap: wrap; gap: 18px; margin-top: 1.3rem; }
-#queue-text { margin: 0; } #queue-left { margin-top: 4px; min-height: 2.5em; }
+.radar { height: 20px; margin: 1.4rem var(--p) 1.1rem; background: #0c2b27; }
+.radar i { display: block; height: 100%; background: var(--enamel); transition: width .3s steps(3); }
+.nav { display: flex; flex-wrap: wrap; gap: 18px; margin-top: 1.3rem; }
+#queue-left { margin: 4px 0 0; min-height: 2.5em; }
+#queue-text { margin: 0; }
 
-@media (min-width: 1000px) {
-  #menu .panel { width: min(1160px, 100%); display: grid; grid-template-columns: 1.1fr 1fr; gap: 72px; align-items: center; }
-}
-
-#tutorial .panel { width: min(820px, 100%); }
+#tutorial .panel { width: min(980px, 100%); }
 .steps { display: flex; gap: 12px; margin: 0 var(--p) 1.2rem; }
 .step { flex: 1; height: 12px; background: #0c2b27; }
 .step.on { background: var(--enamel); }
 .lesson { background: var(--paper); color: var(--ink); padding: 1.1rem 1.3rem 1.4rem; margin: 0 var(--p);
-  --cw: clamp(48px, min(15.5vw, 11vh), 92px); min-height: min(430px, 60dvh); }
-.lesson h2 { font-size: 2.3rem; line-height: 1; color: var(--red); margin-bottom: .6rem; outline: none; }
+  display: grid; grid-template-columns: auto 1fr; gap: 0 1.8rem; align-items: center; min-height: min(430px, 60dvh); }
+.lesson.text { grid-template-columns: 1fr; align-content: start; }
+.lesson { --board: min(420px, 58dvh); }
+.lesson h2 { font-size: 2.3rem; line-height: 1; color: var(--red); margin-bottom: .7rem; outline: none; }
 .lesson p { font-size: 1.2rem; margin-bottom: .8rem; }
-.row { display: flex; flex-wrap: wrap; gap: 14px; margin: 1rem var(--p); align-items: flex-end; }
-.row.tight { gap: 10px; --cw: clamp(42px, min(13vw, 9vh), 62px); }
-.row figure { display: grid; justify-items: center; min-width: 3.4rem; } .row figcaption { margin-top: 8px; }
-.row button.card:hover:enabled { transform: translateY(calc(var(--p) * -1)); }
-.row .right { --line: #1d7a3a; } .row .wrong { opacity: .45; }
-.row .pick { --line: var(--blue); }
-.ladder { display: flex; flex-wrap: wrap; gap: 10px; margin: 1rem 0; padding: 0; list-style: none; }
-.ladder li { background: var(--ink); color: var(--paper); padding: 6px 14px 10px; font-size: 1.1rem; text-align: center; }
-.ladder b { display: block; font-size: 2.2rem; line-height: .9; color: var(--enamel); }
-#answer { min-height: 2.5em; }
+.lesson .board { grid-row: 1 / 3; }
+.lesson .feedback { align-self: start; min-height: 6.6rem; margin-left: var(--p); }
+.lesson.text .feedback { display: none; }
+.lesson .done { color: #1d6b34; }
 
-/* mesa */
-#game { height: 100dvh; display: grid; grid-template-rows: auto minmax(0, 1fr) auto; }
-.bar { display: flex; align-items: center; gap: 14px; padding: 6px 16px 10px; background: var(--ink); }
-.score { flex: 1; display: flex; justify-content: center; gap: 34px; }
-.side { display: grid; grid-template-columns: auto auto; column-gap: 10px; align-items: center; justify-content: space-between; }
-.side b { font-size: 2.5rem; line-height: .9; text-align: right; }
-.side span { font-size: 1.3rem; }
-.pips { grid-column: 1 / 3; display: flex; gap: 4px; }
-.pips i { width: 10px; height: 10px; background: #554c3c; }
-.pips i.on { background: var(--enamel); }
-.stake { text-align: center; line-height: 1; }
-.stake b { display: block; font-size: 2.1rem; line-height: .9; color: var(--enamel); }
-.quit { min-height: 48px; padding: 0 8px; background: none; text-decoration: underline; font-size: 1.1rem; }
+/* partida */
+#game { height: 100dvh; display: grid; justify-content: center; justify-items: center; align-content: center;
+  gap: 20px; grid-template-columns: var(--board); }
+.strip { width: 100%; display: flex; align-items: center; gap: 10px; min-height: 58px; padding: 4px 12px 6px; background: var(--ink); }
+.strip.turn { background: var(--blue); }
+.strip > svg { width: 38px; flex: none; }
+.who { flex: 1; min-width: 0; line-height: 1; }
+.who b { display: block; font-size: 1.5rem; line-height: 1; white-space: nowrap; }
+.who small { font-size: 1.1rem; margin-left: 10px; opacity: .8; }
+.who.off b { text-decoration: line-through; }
+.eaten { display: flex; align-items: center; height: 20px; margin-top: 2px; }
+.eaten svg { width: 18px; margin-right: -7px; }
+.eaten span { margin-left: 13px; }
+.clock { font-size: 2.5rem; line-height: 1; min-width: 1.2em; text-align: right; color: var(--enamel); }
+.clock.hurry { color: #fff; background: var(--red); padding: 0 6px 4px; animation: blink .6s steps(2) infinite; }
+@keyframes blink { 50% { opacity: .45; } }
+.quit { min-height: 44px; padding: 0 4px; background: none; text-decoration: underline; font-size: 1.05rem; }
+#status { min-height: 1.25em; font-size: 1.25rem; line-height: 1.25; text-align: center; text-shadow: 2px 2px var(--ink); }
 
-.table { position: relative; margin: 14px auto 10px; width: min(1180px, calc(100% - 28px)); min-height: 0; color: var(--ink);
-  background: conic-gradient(#f0b42b 25%, var(--enamel) 0 50%, #f0b42b 0 75%, var(--enamel) 0) 0 0 / 16px 16px;
-  box-shadow: var(--frame), inset 0 0 0 var(--p) var(--enamel-lite), inset 0 0 0 calc(var(--p) * 3) var(--enamel-dark),
-    0 calc(var(--p) * 2) var(--ink); }
-.corner { position: absolute; top: 22px; line-height: 1; }
-.vira { left: 26px; display: flex; gap: 12px; --cw: clamp(40px, 6.6vh, 74px); }
-.vira b { display: block; font-size: 2.2rem; line-height: .9; }
-.tricks { right: 24px; text-align: right; }
-.tricks div { display: flex; gap: 6px; margin-top: 6px; justify-content: flex-end; }
-.tricks i { width: 1.3rem; height: 1.3rem; border: 3px solid var(--ink); background: #0002; font-style: normal;
-  line-height: .85rem; text-align: center; color: #fff; }
-.tricks i.us { background: var(--blue); } .tricks i.them { background: var(--red); }
-.tricks i.tie { background: var(--paper); color: var(--ink); }
-
-.seat { position: absolute; z-index: 1; width: 5.6rem; text-align: center; line-height: 1; }
-.seat.p0 { bottom: 20px; left: 50%; transform: translateX(-50%); width: 12rem; }
-.seat.p1 { right: 24px; top: 50%; transform: translateY(-50%); }
-.seat.p2 { top: 22px; left: 50%; transform: translateX(-50%); width: max-content; min-width: 7rem; }
-.seat.p3 { left: 24px; top: 50%; transform: translateY(-50%); }
-.name { display: block; font-size: 1.2rem; padding: 1px 4px 4px; box-shadow: none; white-space: nowrap; }
-.seat.turn .name { background: var(--ink); color: var(--paper); box-shadow: var(--frame); }
-.seat small { display: block; white-space: nowrap; font-size: .95rem; margin-top: 5px; }
-.seat.off .name { text-decoration: line-through; }
-.backs { display: flex; justify-content: center; gap: 8px; height: 30px; margin-bottom: 6px; --p: 2px; }
-.backs i { width: 20px; height: 28px; --line: var(--paper); }
-.clock { height: 8px; margin-top: 6px; background: #0003; }
-.clock i { display: block; height: 100%; background: var(--red); transform-origin: left; animation: drain steps(20) forwards; }
-@keyframes drain { to { transform: scaleX(0); } }
-.bubble { position: absolute; z-index: 5; left: 50%; bottom: calc(100% + 8px); transform: translateX(-50%); white-space: nowrap;
-  background: #fff; color: var(--red); padding: 0 14px 6px; font-size: 2rem; line-height: 1; animation: shake .3s steps(3); }
-.p1 .bubble { left: auto; right: 0; transform: none; } .p3 .bubble { left: 0; transform: none; }
-.p2 .bubble { bottom: auto; top: calc(100% + 8px); }
-@keyframes shake { 0% { translate: 0 -8px; } 33% { translate: -8px 0; } 66% { translate: 8px 0; } }
-
-.card { position: relative; flex: none; display: block; width: var(--cw); height: calc(var(--cw) * 1.4); padding: 0;
-  background: #fff; color: var(--ink); }
-.card.red { color: var(--red); }
-.card b { position: absolute; left: 9%; top: 1%; font-size: calc(var(--cw) * .58); line-height: .82; }
-.card svg { position: absolute; display: block; }
-.card .suit { right: 9%; bottom: 7%; width: 56%; }
-.card.court .suit { right: auto; left: 9%; bottom: 8%; width: 26%; }
-.card.court .face { right: 0; bottom: 0; width: 62%; }
-.card.man { --line: var(--blue); background: #e3f1ff; }
-.card.best { z-index: 2; --line: var(--red); box-shadow: var(--frame), 0 calc(var(--p) * 2) var(--ink); }
-.play { position: absolute; left: 50%; top: 54%; }
-.play.p0 { transform: translate(-50%, 5%); } .play.p2 { transform: translate(-50%, -105%); }
-.play.p1 { transform: translate(62%, -50%); } .play.p3 { transform: translate(-162%, -50%); }
-.play.new { animation: drop .2s steps(3); }
-@keyframes drop { from { opacity: 0; scale: 1.4; } }
-.banner { position: absolute; z-index: 4; left: 50%; bottom: 16px; transform: translateX(-50%); width: max-content; max-width: 88%;
-  background: var(--ink); color: var(--paper); --line: var(--paper); padding: 4px 24px 10px; text-align: center; font-size: 1.15rem; }
-.banner b { display: block; font-size: 2.4rem; line-height: 1; color: var(--enamel); }
-.call { display: flex; align-items: center; gap: 18px; line-height: 1.05; text-align: left; }
-.call b { font-size: 3.6rem; line-height: .85; min-width: 1.05em; text-align: center; }
-@media (min-width: 1000px) { .call { left: auto; right: 32px; bottom: 28px; transform: none; } }
-.call small { display: block; font-size: 1em; }
-.call.hurry { background: var(--red-dark); }
-.call.hurry b { color: #fff; animation: blink .5s steps(2) infinite; }
-@keyframes blink { 50% { opacity: .35; } }
-
-.foot { padding: 4px 14px 16px; display: grid; gap: 10px; justify-items: center; }
-#status { min-height: 1.25em; font-size: 1.3rem; text-align: center; text-shadow: 2px 2px var(--ink); }
-.acts { display: flex; flex-wrap: wrap; justify-content: center; gap: 16px; min-height: 52px; }
-.hand { --cw: clamp(70px, min((100vw - 118px) / 3, 15.5vh), 180px); display: flex; gap: 14px; height: calc(var(--cw) * 1.4); }
-.hand .card:enabled { transition: transform .1s steps(2); }
-.hand .card:enabled:hover { transform: translateY(calc(var(--p) * -2)); }
-.hand .card:disabled { cursor: default; }
-.hand .gone { visibility: hidden; }
-.hand.dim .card { filter: brightness(.72); }
-.hand.cover .card { filter: grayscale(1) brightness(.65); }
-.mates { flex: 1 0 100%; display: flex; gap: 12px; align-items: center; justify-content: center; font-size: 1.1rem; --cw: 46px; }
+.board { width: var(--board); aspect-ratio: 1; display: grid; grid-template-columns: repeat(8, 1fr); background: var(--light);
+  box-shadow: var(--frame), 0 0 0 calc(var(--p) * 2) var(--enamel), 0 0 0 calc(var(--p) * 3) var(--ink); }
+.sq { position: relative; aspect-ratio: 1; padding: 0; background: none; min-width: 0; }
+.sq.dark { background: var(--dark); }
+.sq.dark:disabled { cursor: default; }
+.sq.last { background: #58955a; }
+.sq svg { position: absolute; inset: 8%; width: 84%; height: 84%; display: block; }
+.sq.can { box-shadow: inset 0 0 0 max(3px, calc(var(--board) / 160)) var(--enamel); }
+.sq.picked { background: var(--enamel); }
+.sq.picked svg { top: 2%; }
+.sq.goal::after { content: ""; position: absolute; inset: 34%; background: var(--enamel);
+  box-shadow: 0 0 0 max(2px, calc(var(--board) / 200)) var(--ink); }
+.sq.goal:hover::after { inset: 26%; }
+.sq.eaten-now svg { opacity: .35; }
+.sq:focus-visible { outline-offset: -4px; z-index: 2; }
+.sq.moving { z-index: 4; }
 
 /* chat */
 #chat { position: fixed; left: 16px; bottom: 16px; z-index: 10; color: var(--ink); }
 #chat-open { position: relative; }
 #unread { position: absolute; top: -12px; right: -12px; min-width: 26px; height: 26px; padding: 0 6px; background: var(--red); color: #fff;
   font-size: 1.1rem; line-height: 24px; }
-#chat-box { width: min(350px, calc(100vw - 32px)); height: min(380px, 60dvh); display: flex; flex-direction: column; background: var(--paper); }
-.tabs { display: flex; background: var(--ink); color: var(--paper); }
-.tabs button { min-height: 48px; padding: 0 16px 4px; background: none; font-size: 1.15rem; }
-.tabs button[aria-selected=true] { background: var(--paper); color: var(--ink); }
-.tabs .has::after { content: ""; display: inline-block; width: 8px; height: 8px; margin-left: 6px; background: var(--enamel); }
-#chat-close { margin-left: auto; }
+#chat-box { width: min(350px, calc(100vw - 32px)); height: min(420px, 60dvh); display: flex; flex-direction: column; background: var(--paper); }
+.chat-top { display: flex; align-items: center; background: var(--ink); color: var(--paper); padding-left: 14px; font-size: 1.15rem; }
+#chat-close { min-height: 48px; margin-left: auto; padding: 0 16px 4px; background: none; }
 #log { flex: 1; overflow-y: auto; padding: 10px 14px; font-size: 1.05rem; line-height: 1.15; }
 #log p { overflow-wrap: anywhere; margin-bottom: 6px; }
-#log button { padding: 0; background: none; color: var(--red); }
-#log .mate { color: var(--blue); }
+#log button { padding: 0; background: none; color: var(--red); text-decoration: underline; }
+#log b { color: var(--blue); }
 #log .empty { color: var(--soft); }
 #chat form { display: flex; align-items: center; gap: 8px; padding: 10px; border-top: var(--p) solid var(--paper-dark); }
 #chat input { flex: 1; min-width: 0; height: 44px; padding: 0 10px 3px; border: 3px solid var(--ink); background: #fff; }
@@ -1078,61 +890,51 @@ h1 { font-size: clamp(6rem, 34vw, 11rem); line-height: .72; margin: 0 0 1.4rem; 
 #over h2 { font-size: 3.4rem; line-height: .9; color: var(--red); }
 #over p { margin: 1rem 0 1.3rem; font-size: 1.25rem; }
 #over .btn { margin: 8px; }
-#toast { position: fixed; z-index: 30; top: 100px; left: 50%; transform: translateX(-50%); width: max-content; max-width: 88vw;
+#toast { position: fixed; z-index: 30; top: 90px; left: 50%; transform: translateX(-50%); width: max-content; max-width: 88vw;
   background: var(--ink); color: var(--paper); --line: var(--enamel); padding: 8px 20px 12px; font-size: 1.15rem; }
 
-@media (max-width: 600px) {
+@media (min-width: 1000px) {
+  #menu .panel { width: min(1160px, 100%); display: grid; grid-template-columns: 1.1fr 1fr; gap: 72px; align-items: center; }
+  #chat-box { width: clamp(230px, calc((100vw - var(--board)) / 2 - 56px), 400px); }
+}
+@media (max-width: 760px) {
   :root { --p: 3px; }
-  .screen { padding: 22px 18px; } .hero { --cw: 60px; }
-  .bar { padding: 4px 8px 8px; gap: 6px; } .score { gap: 16px; } .pips { gap: 2px; } .pips i { width: 7px; height: 7px; }
-  .side b { font-size: 2.1rem; } .call { font-size: 1rem; padding: 4px 14px 8px; gap: 10px; } .call b { font-size: 3rem; }
-  h1 { font-size: 6rem; margin-bottom: 1.1rem; } .lead { font-size: 1.1rem; margin-bottom: 1rem; }
+  .screen { padding: 22px 18px; }
+  h1 { font-size: 5.6rem; margin-bottom: 1.1rem; } .lead { font-size: 1.1rem; margin-bottom: 1rem; }
   .modes { gap: 14px; } .mode { padding: 8px 14px 12px; font-size: 1rem; } .mode strong { font-size: 1.6rem; }
-  .corner { top: 16px; } .vira { left: 16px; gap: 8px; --cw: 40px; } .tricks { right: 16px; } .tricks div { gap: 3px; }
-  .seat { width: 4.4rem; } .seat.p1 { right: 12px; } .seat.p3 { left: 12px; } .seat.p2 { top: 16px; min-width: 5.6rem; }
-  .backs { height: 24px; } .backs i { width: 15px; height: 21px; }
-  .name { font-size: 1.05rem; }
-  .foot { padding: 2px 8px 12px; } .acts { gap: 12px; } .btn { padding-left: 15px; padding-right: 15px; }
-  .hand { margin-left: 70px; gap: 10px; }
-  .steps { gap: 8px; } .lesson { padding: .9rem 1rem 1.1rem; } .lesson h2 { font-size: 2rem; } .lesson p { font-size: 1.1rem; }
-  .row { gap: 11px; } .row.tight { gap: 9px; }
-  #chat { left: 9px; bottom: 12px; } #chat-open { padding: 4px 9px 8px; font-size: 1.1rem; }
+  #game { gap: 16px; padding-bottom: 60px; --board: min(100vw - 32px, 100dvh - 280px); }
+  .lesson, .lesson.text { grid-template-columns: 1fr; padding: .9rem 1rem 1.1rem; --board: min(100vw - 92px, 38dvh); }
+  .lesson .board { margin: 8px auto 1.2rem; grid-row: auto; order: 1; } .lesson .feedback { order: 2; min-height: 7.6rem; } .lesson h2 { font-size: 2rem; } .lesson p { font-size: 1.1rem; }
+  .nav { gap: 13px; } .btn { padding-left: 15px; padding-right: 15px; }
+  #chat { left: 12px; bottom: 12px; }
 }
-@media (max-width: 359px) {
-  html { font-size: 17px; } .backs, .seat.p1 small, .seat.p3 small { display: none; } .btn { min-height: 42px; }
-  .score { gap: 9px; } .seat small { font-size: .8rem; } .call small { display: none; } .pips { gap: 1px; } .pips i { width: 5px; }
-  .seat.p2 { min-width: 4.4rem; } .hand { --cw: 62px; }
-}
-@media (max-height: 620px) and (min-aspect-ratio: 4/3) {
-  :root { --p: 3px; --cw: 50px; } .hero { display: none; }
+@media (max-height: 560px) and (min-aspect-ratio: 4/3) {
+  :root { --p: 3px; --board: calc(100dvh - 36px); } .hero { display: none; }
   #menu .panel { width: 100%; display: grid; grid-template-columns: 1fr 1.1fr; gap: 36px; align-items: center; }
-  h1 { font-size: 6.4rem; } .lead { font-size: 1.1rem; } .note { margin: .8rem 0 0; }
-  .modes { gap: 12px; } .mode { padding: 4px 14px 8px; font-size: 1rem; } .mode strong { font-size: 1.5rem; }
-  .call { font-size: 1rem; padding: 2px 14px 6px; bottom: 10px; } .call b { font-size: 2.6rem; }
-  #game { grid-template: auto minmax(0, 1fr) / minmax(0, 1fr) 316px; }
-  .bar { grid-column: 1 / 3; padding: 2px 12px 6px; } .side b { font-size: 1.9rem; }
-  .table { margin: 10px 12px 18px; width: auto; } .corner, .seat.p2 { top: 14px; } .seat.p0 { bottom: 14px; }
-  .backs { display: none; } .foot { align-content: center; padding: 4px 8px; } .hand { --cw: 82px; margin-left: 0; gap: 12px; }
+  h1 { font-size: 5.8rem; } .lead { font-size: 1.1rem; } .note { margin: .8rem 0 0; }
+  .modes { gap: 14px; } .mode { padding: 4px 14px 8px; font-size: 1rem; } .mode strong { font-size: 1.5rem; }
+  #game { padding: 0; --board: calc(100dvh - 36px); grid-template: auto auto auto / var(--board) minmax(200px, 300px); gap: 14px 24px; }
+  #game .board { grid-row: 1 / 4; }
+  .lesson, .lesson.text { grid-template-columns: auto 1fr; --board: 62dvh; } .lesson .board { grid-row: 1 / 3; order: 0; margin: 8px; }
+  .who small { display: none; }
 }
-@media (prefers-reduced-motion: reduce) {
-  .bubble, .play.new, .hero .card, .call.hurry b { animation: none; } .hand .card { transition: none !important; }
-}
+@media (max-width: 400px) { .who small { display: none; } }
+@media (prefers-reduced-motion: reduce) { .hero svg, .clock.hurry { animation: none; } }
 """
 
 BODY = r"""
 <main id="menu" class="screen">
   <div class="panel">
     <div>
-    <div class="hero" id="hero" aria-hidden="true"></div>
-    <h1>Truco</h1>
-    <p class="lead">Quatro na mesa, dois contra dois. Escolha o modo e a gente acha o resto da turma.</p>
-    <p class="note">Sem cadastro. Nada é gravado: seu código e suas mensagens somem no fim da sessão.</p>
+      <div class="hero" id="hero" aria-hidden="true"></div>
+      <h1>Damas</h1>
+      <p class="lead">A gente procura alguém online para jogar com você. Se não tiver ninguém, um bot entra no lugar.</p>
+      <p class="note">Sem cadastro. Nada é gravado: seu código e suas mensagens somem no fim da sessão.</p>
     </div>
     <div class="modes">
-      <button class="mode" id="join"><strong>Paulista</strong>A vira define a manilha. Vai a 12.</button>
-      <button class="mode alt" id="join-bots"><strong>Paulista com bots</strong>Começa na hora: você e três bots.</button>
-      <button class="mode learn" id="learn"><strong>Aprender a jogar</strong>Tutorial rápido, com cartas para testar.</button>
-      <button class="mode" disabled><strong>Mineiro</strong>Em breve.</button>
+      <button class="mode" id="join"><strong>Jogar online</strong>Encontre um adversário agora.</button>
+      <button class="mode alt" id="join-bot"><strong>Jogar com bot</strong>Começa na hora, sem esperar ninguém.</button>
+      <button class="mode learn" id="learn"><strong>Aprender a jogar</strong>Tutorial rápido, jogando no tabuleiro.</button>
     </div>
   </div>
 </main>
@@ -1149,37 +951,30 @@ BODY = r"""
   <div class="panel">
     <p>Seu código nesta sessão</p>
     <p class="tag-big" id="my-tag"></p>
-    <div class="slots" id="slots" aria-hidden="true"><i></i><i></i><i></i><i></i></div>
+    <div class="radar" aria-hidden="true"><i id="radar"></i></div>
     <p class="lead" id="queue-text" aria-live="polite"></p>
     <p class="note" id="queue-left"></p>
-    <div class="queue-acts">
-      <button class="btn hot" id="queue-bots">Jogar só com bots</button>
-      <button class="btn" id="cancel">Sair da fila</button>
+    <div class="nav">
+      <button class="btn hot" id="queue-bot">Jogar com bot já</button>
+      <button class="btn" id="cancel">Cancelar</button>
     </div>
   </div>
 </main>
 
 <main id="game" hidden>
-  <div class="bar" id="bar"></div>
-  <div class="table" id="table"></div>
-  <div class="foot">
-    <p id="status" aria-live="polite"></p>
-    <div class="acts" id="acts"></div>
-    <div class="hand" id="hand"></div>
-  </div>
+  <div class="strip" id="rival"></div>
+  <div class="board" id="board"></div>
+  <p id="status" aria-live="polite"></p>
+  <div class="strip" id="me"></div>
 </main>
 
 <aside id="chat" hidden aria-label="Chat">
   <button class="btn" id="chat-open">Chat<span id="unread" hidden></span></button>
   <div id="chat-box" hidden>
-    <div class="tabs" role="tablist">
-      <button role="tab" id="tab-all" aria-controls="log">Global</button>
-      <button role="tab" id="tab-team" aria-controls="log">Dupla</button>
-      <button id="chat-close" aria-label="Fechar chat">Fechar</button>
-    </div>
+    <div class="chat-top"><span id="chat-title"></span><button id="chat-close" aria-label="Fechar chat">Fechar</button></div>
     <div id="log" role="log"></div>
     <form id="chat-form" autocomplete="off">
-      <input id="chat-text" maxlength="250" aria-label="Mensagem">
+      <input id="chat-text" maxlength="250" aria-label="Mensagem para o adversário" placeholder="Mensagem">
       <span id="count">250</span>
       <button class="btn">Enviar</button>
     </form>
@@ -1200,15 +995,12 @@ BODY = r"""
 JS = r"""
 "use strict";
 const $ = id => document.getElementById(id);
-const SUIT = {o: "ouros", e: "espadas", c: "copas", p: "paus"};
-const RANKS = "4567QJKA23";
-const CALL = {3: "Truco!", 6: "Seis!", 9: "Nove!", 12: "Doze!"};
+const LESSON_BOARDS = @LESSONS@;
+const BOT_WAIT = @BOT_WAIT@;
 
-let ws, screen = "menu", tag = "", st = null, prev = null, retries = 0, stopped = false;
-let mode = "join", fillAt = null, endsAt = null;
-let covering = false, bubble = null, bubbleTimer, toastTimer, lastEvent = 0;
-let log = [], scope = "all", chatOpen = false, unread = {all: 0, team: 0};
-const muted = new Set();
+let ws, screen = "menu", tag = "", st = null, retries = 0, stopped = false;
+let mode = "join", fillAt = null, endsAt = null, toastTimer, overTimer;
+let log = [], chatOpen = false, unread = 0, muted = false;
 
 function el(name, props, ...kids) {
   const node = document.createElement(name);
@@ -1227,13 +1019,128 @@ function show(name) {
   screen = name;
   for (const id of ["menu", "tutorial", "queue", "game"]) $(id).hidden = id !== name;
   $("chat").hidden = name !== "game";
-  $("over").hidden = true;
-  if (name !== "game") { st = prev = null; document.title = "Truco Online"; }
+  $("over").hidden = true; clearTimeout(overTimer);
+  if (name !== "game") { st = null; document.title = "Damas Online"; }
 }
 
+/* ---- desenhos em pixels ---- */
+const MAN_ART = [
+  "...kkkkkk...", ".kkhhhhhhkk.", "khhmmmmmmhhk", "khmmddddmmhk", "kmmdmmmmdmmk", "kmmdmmmmdmmk",
+  "kmmmhhhhmmmk", "kdmmmmmmmmdk", "kddmmmmmmddk", "kddddddddddk", ".kkddddddkk.", "...kkkkkk..."];
+const KING_ART = [
+  "...kkkkkk...", ".kkhhhhhhkk.", "khhmmmmmmhhk", "khymmyymmyhk", "kmyymyymyymk", "kmyyyyyyyymk",
+  "kmyyyyyyyymk", "kdoooooooodk", "kddmmmmmmddk", "kddddddddddk", ".kkddddddkk.", "...kkkkkk..."];
+const PAINT = {
+  w: {k: "#1f1a12", h: "#ffffff", m: "#f2e6c6", d: "#c2ab78", y: "#eda317", o: "#9a5f06"},
+  r: {k: "#1f1a12", h: "#ee6a52", m: "#c42d1e", d: "#84190f", y: "#ffc93c", o: "#b87708"},
+};
+function pieceArt(code) {
+  const make = (name, attrs) => {
+    const node = document.createElementNS("http://www.w3.org/2000/svg", name);
+    for (const key in attrs) node.setAttribute(key, attrs[key]);
+    return node;
+  };
+  const rows = code === code.toUpperCase() ? KING_ART : MAN_ART, paint = PAINT[code.toLowerCase()];
+  const svg = make("svg", {viewBox: "0 0 12 12", "shape-rendering": "crispEdges", "aria-hidden": "true"});
+  rows.forEach((row, y) => {
+    for (let x = 0, end; x < 12; x = end) {
+      for (end = x + 1; row[end] === row[x]; end++);
+      if (row[x] !== ".") svg.append(make("rect", {x, y, width: end - x, height: 1, fill: paint[row[x]]}));
+    }
+  });
+  return svg;
+}
+
+/* ---- tabuleiro: usado na partida e no tutorial ---- */
+const PIECE = {w: "pedra branca", W: "dama branca", r: "pedra vermelha", R: "dama vermelha"};
+const squareName = sq => "abcdefgh"[sq % 8] + (8 - (sq >> 3));
+class BoardView {
+  constructor(root, id) { this.root = root; this.id = id; this.key = null; }
+  set({key, board, flip = false, moves = [], last = null, onMove}) {
+    if (key !== this.key) { this.path = []; this.locked = false; }
+    const fresh = key !== this.key && this.key !== null;
+    Object.assign(this, {key, board, flip, moves, last, onMove});
+    this.draw();
+    if (fresh && last && !this.dragged) this.animate(last);
+    this.dragged = false;
+  }
+  matching() {
+    return this.moves.filter(move => this.path.every((sq, i) => move.path[i] === sq));
+  }
+  click(sq) {
+    if (this.locked) return;
+    const at = this.path.length;
+    if (at) {
+      let next = this.matching().filter(move => move.path[at] === sq);
+      // Tocar direto no destino final também vale, se não houver dúvida.
+      if (!next.length && at === 1) next = this.matching().filter(move => move.path[move.path.length - 1] === sq);
+      if (next.length) {
+        this.path.push(sq);
+        if (next.length === 1) {
+          this.dragged = this.path.length > 2;
+          this.path = [...next[0].path]; this.locked = true; this.draw();
+          this.onMove(next[0]);
+        } else this.draw();
+        return;
+      }
+    }
+    this.path = this.moves.some(move => move.path[0] === sq) && !(at === 1 && this.path[0] === sq) ? [sq] : [];
+    this.draw();
+  }
+  draw() {
+    const focused = document.activeElement && this.root.contains(document.activeElement) ? document.activeElement.id : null;
+    const {path} = this, at = path.length, options = at ? this.matching() : [];
+    const movable = new Set(this.moves.map(move => move.path[0]));
+    const goals = new Set(this.locked ? [] : options.map(move => move.path[at]));
+    const pieces = [...this.board];
+    const gone = new Set();
+    if (at > 1) {
+      pieces[path[at - 1]] = this.board[path[0]];
+      if (path[at - 1] !== path[0]) pieces[path[0]] = ".";
+      options[0].taken.slice(0, at - 1).forEach(sq => gone.add(sq));
+    }
+    const cells = [];
+    for (let i = 0; i < 64; i++) {
+      const sq = this.flip ? 63 - i : i;
+      if (((sq >> 3) + sq % 8) % 2 === 0) { cells.push(el("div", {className: "sq"})); continue; }
+      const code = pieces[sq], can = !this.locked && movable.has(sq) && at < 2, goal = goals.has(sq);
+      let cls = "sq dark";
+      if (this.last && this.last.path.includes(sq)) cls += " last";
+      if (can && !at) cls += " can";
+      if (at && path[at - 1] === sq) cls += " picked";
+      if (goal) cls += " goal";
+      if (gone.has(sq)) cls += " eaten-now";
+      const label = squareName(sq) + (code === "." ? "" : ", " + PIECE[code]) + (goal ? ", destino" : "");
+      cells.push(el("button", {type: "button", id: this.id + sq, className: cls, disabled: !(can || goal || at),
+        tabIndex: can || goal ? 0 : -1, "aria-label": label, onclick: () => this.click(sq)}, code !== "." && pieceArt(code)));
+    }
+    this.root.replaceChildren(...cells);
+    if (focused && $(focused)) $(focused).focus();
+  }
+  animate({path, taken}) {
+    if (matchMedia("(prefers-reduced-motion: reduce)").matches) return;
+    const end = path[path.length - 1], cell = $(this.id + end), piece = cell.querySelector("svg");
+    if (!piece) return;
+    const size = cell.offsetWidth, sign = this.flip ? -1 : 1, time = 220 * (path.length - 1);
+    cell.classList.add("moving");
+    piece.animate(path.map(sq => ({easing: "steps(6)", transform:
+      `translate(${(sq % 8 - end % 8) * sign * size}px, ${((sq >> 3) - (end >> 3)) * sign * size}px)`})), time)
+      .onfinish = () => cell.classList.remove("moving");
+    const eaten = st && screen === "game" && (this.last.mine ? st.side === "w" ? "r" : "w" : st.side);
+    taken.forEach((sq, i) => {
+      if (!eaten || $(this.id + sq).firstChild) return;
+      const ghost = pieceArt(eaten);
+      $(this.id + sq).append(ghost);
+      ghost.animate([{opacity: 1}, {opacity: 0}], {duration: 240, delay: 220 * (i + .6), fill: "both", easing: "steps(3)"})
+        .onfinish = () => ghost.remove();
+    });
+  }
+}
+const table = new BoardView($("board"), "sq-");
+
 /* ---- conexão ---- */
-function store(token) { try { sessionStorage.setItem("token", token); } catch (e) {} }
-function stored() { try { return sessionStorage.getItem("token"); } catch (e) { return null; } }
+function store(token) { try { sessionStorage.setItem("damas", token); } catch (e) {} }
+function stored() { try { return sessionStorage.getItem("damas"); } catch (e) { return null; } }
 function send(data) {
   if (ws && ws.readyState === 1) { ws.send(JSON.stringify(data)); return true; }
   toast("Sem conexão. Tentando de novo…"); return false;
@@ -1244,11 +1151,11 @@ function connect() {
   ws.onmessage = event => receive(JSON.parse(event.data));
   ws.onclose = event => {
     if (event.code === 4001) {
-      stopped = true; show("menu"); $("join").disabled = $("join-bots").disabled = true;
+      stopped = true; show("menu"); $("join").disabled = $("join-bot").disabled = true;
       toast("O jogo foi aberto em outra aba. Continue por lá.", 0); return;
     }
     if (stopped) return;
-    if (screen !== "menu") toast("Conexão perdida. Reconectando…", 0);
+    if (screen === "queue" || screen === "game") toast("Conexão perdida. Reconectando…", 0);
     setTimeout(connect, Math.min(5000, 500 * 2 ** retries++));
   };
 }
@@ -1256,360 +1163,220 @@ function receive(msg) {
   if (msg.t === "welcome") {
     if (retries) $("toast").hidden = true;
     retries = 0; tag = msg.tag; store(msg.token); $("my-tag").textContent = tag;
-    if (msg.inGame) { newTable(); }
+    if (msg.inGame) newGame();
     else if (screen === "queue") send({t: "join"});
-    else if (screen === "game" && (!st || st.phase !== "over")) {
+    else if (screen === "game" && (!st || !st.result)) {
       show("menu"); toast("A partida terminou enquanto você estava fora.", 6000);
     }
   } else if (msg.t === "queue") {
     if (screen !== "queue") show("queue");
-    const n = Math.min(4, msg.n);
-    [...$("slots").children].forEach((slot, i) => slot.className = i < n ? "on" : "");
-    $("queue-text").textContent = n === 4 ? "Mesa completa. Embaralhando…"
-      : `${n} de 4 jogadores. Faltam ${4 - n}.`.replace("Faltam 1.", "Falta 1.");
-    $("queue-bots").disabled = n === 4;
-    fillAt = n === 4 ? null : Date.now() + msg.left * 1000;
-    countdown();
+    fillAt = Date.now() + msg.left * 1000;
+    $("queue-text").textContent = "Procurando um adversário…"; $("queue-bot").disabled = false;
+    tickQueue();
   } else if (msg.t === "check") {
+    if (screen === "queue") { fillAt = null; $("queue-text").textContent = "Partida encontrada!"; $("queue-bot").disabled = true; tickQueue(); }
     send({t: "ready"});
   } else if (msg.t === "state") {
-    if (screen !== "game" || (st && st.phase === "over")) newTable();
-    prev = st; st = msg;
-    endsAt = msg.left === null ? null : Date.now() + msg.left * 1000;
+    if (screen !== "game" || (st && st.result)) newGame();
+    const first = !st;
+    st = msg; endsAt = msg.left === null ? null : Date.now() + msg.left * 1000;
+    if (first) { $("chat").hidden = st.rival.bot; renderChat(); }
     update();
-    if (!prev) {
-      // Só com bots na mesa não há com quem conversar.
-      $("chat").hidden = st.players.every((player, seat) => player.bot || seat === st.seat);
-      renderChat();
-    }
   } else if (msg.t === "chat") {
-    addChat(msg);
+    if (muted && msg.tag !== tag) return;
+    log.push(msg);
+    if (log.length > 200) log.shift();
+    if (!chatOpen) unread++;
+    renderChat();
   } else if (msg.t === "error") {
     toast(msg.text);
   }
 }
-function countdown() {
-  const left = fillAt === null ? null : Math.max(0, Math.round((fillAt - Date.now()) / 1000));
-  $("queue-left").textContent = left === null ? ""
-    : `Deixe esta aba aberta. Se ninguém mais entrar, bots completam a mesa em ${left} s.`;
+function tickQueue() {
+  const left = fillAt === null ? 0 : Math.max(0, Math.round((fillAt - Date.now()) / 1000));
+  $("radar").style.width = 100 * (1 - left / BOT_WAIT) + "%";
+  $("queue-left").textContent = fillAt === null ? "" : `Se ninguém aparecer, você joga com um bot em ${left} s.`;
 }
-setInterval(countdown, 1000);
+setInterval(() => { if (screen === "queue") tickQueue(); }, 500);
 function start(next) { mode = next; send({t: mode}); }
-function newTable() {
-  show("game"); st = prev = null; log = []; unread = {all: 0, team: 0}; muted.clear();
-  lastEvent = 0; bubble = null; covering = false; $("chat-text").value = ""; $("count").textContent = 250;
-  setScope("all"); openChat(innerWidth >= 1200 && innerHeight >= 700);
-}
 
-/* ---- desenhos em pixels ---- */
-const SUIT_ART = {
-  o: ["...#...", "..###..", "..###..", ".#####.", "#######", ".#####.", "..###..", "..###..", "...#..."],
-  e: ["....#....", "...###...", "..#####..", ".#######.", "#########", "#########", ".##.#.##.", "....#....", "...###..."],
-  c: [".##...##.", "####.####", "#########", "#########", ".#######.", "..#####..", "...###...", "....#...."],
-  p: ["...###...", "...###...", "...###...", ".##.#.##.", "#########", "#########", ".##.#.##.", "....#....", "...###..."],
-};
-const FACE_ART = {
-  K: ["y..yy..y", "yyyyyyyy", "yryyyyry", ".ssssss.", ".sksksS.", ".ssssss.", ".hhsshh.", ".hhhhhh.", "##hhhh##", "##y##y##", "########"],
-  Q: ["..y..y..", ".yyyyyy.", "hhyrryhh", "hssssssh", "hskskSsh", "hssssssh", "hssrrssh", "hhssssh.", ".##yy##.", "###yy###", "########"],
-  J: ["....#...", "..#####y", ".######y", ".hssssh.", ".hkskSh.", ".hssssh.", "..ssss..", "...ss...", ".##yy##.", "########", "########"],
-};
-const PAINT = {"#": "currentColor", y: "#f3b933", r: "#c42d1e", s: "#f0bd8f", S: "#dca273", h: "#6b3f1d", k: "#1f1a12"};
-function sprite(rows, className) {
-  const make = (name, attrs) => {
-    const node = document.createElementNS("http://www.w3.org/2000/svg", name);
-    for (const key in attrs) node.setAttribute(key, attrs[key]);
-    return node;
-  };
-  const svg = make("svg", {class: className, viewBox: `0 0 ${rows[0].length} ${rows.length}`,
-    "shape-rendering": "crispEdges", "aria-hidden": "true"});
-  rows.forEach((row, y) => {
-    for (let x = 0, end; x < row.length; x = end) {
-      for (end = x + 1; row[end] === row[x]; end++);
-      if (row[x] !== ".") svg.append(make("rect", {x, y, width: end - x, height: 1, fill: PAINT[row[x]]}));
-    }
-  });
-  return svg;
-}
-
-/* ---- mesa ---- */
-const pos = seat => (seat - st.seat + 4) % 4;
-function cardName(card) {
-  return card === "back" ? "Carta virada" : `${card[0]} de ${SUIT[card[1]]}`;
-}
-function card(code, tagName = "div", props = {}, manilha = st && st.manilha) {
-  let cls = "card " + (props.className || "");
-  if (code === "back") cls += " back";
-  else {
-    if ("oc".includes(code[1])) cls += " red";
-    if (code[0] === manilha) cls += " man";
-    if (FACE_ART[code[0]]) cls += " court";
-  }
-  const label = cardName(code) + (code[0] === manilha ? ", manilha" : "");
-  const extra = tagName === "div" ? {role: "img"} : {};
-  const node = el(tagName, {...extra, ...props, className: cls, "aria-label": label});
-  if (code !== "back") {
-    node.append(el("b", null, code[0]), sprite(SUIT_ART[code[1]], "suit"));
-    if (FACE_ART[code[0]]) node.append(sprite(FACE_ART[code[0]], "face"));
-  }
-  return node;
+/* ---- partida ---- */
+function newGame() {
+  show("game"); st = null; table.key = null; log = []; unread = 0; muted = false;
+  $("chat-text").value = ""; $("count").textContent = 250;
+  openChat(innerWidth >= 1200 && innerHeight >= 700);
 }
 function update() {
-  if (st.event.n > lastEvent) {
-    if (lastEvent || prev) {
-      bubble = {seat: st.event.seat, text: st.event.text};
-      clearTimeout(bubbleTimer);
-      bubbleTimer = setTimeout(() => { bubble = null; document.querySelectorAll(".bubble").forEach(b => b.remove()); }, 2600);
-    }
-    lastEvent = st.event.n;
-  }
-  if (!st.canCover) covering = false;
-  const focused = document.activeElement && document.activeElement.id;
-  renderBar(); renderTable(); renderFoot();
-  if (focused && $(focused) && document.activeElement !== $(focused)) $(focused).focus();
-  if (st.phase === "over") renderOver();
-}
-function renderBar() {
-  const side = (name, points) => el("div", {className: "side"}, el("span", null, name), el("b", null, points),
-    el("div", {className: "pips", "aria-hidden": "true"},
-      ...Array.from({length: 12}, (_, i) => el("i", {className: i < points ? "on" : ""}))));
-  $("bar").replaceChildren(
-    el("div", {className: "stake"}, "Vale", el("b", null, st.stake)),
-    el("div", {className: "score"}, side("Nós", st.score[0]), side("Eles", st.score[1])),
-    el("button", {className: "quit", id: "quit", onclick: quit}, "Sair"));
-}
-function quit() {
-  if (confirm("Sair agora dá a vitória para a outra dupla. Sair mesmo?")) {
-    if (send({t: "leave"})) show("menu");
-  }
-}
-function waiting(seat) {
-  if (st.phase === "play") return seat === st.turn;
-  if (st.phase === "respond") return seat % 2 !== st.asker % 2;
-  if (st.phase === "eleven") return !!st.mustDecide === (seat % 2 === st.seat % 2);
-  return false;
-}
-function renderTable() {
-  const seats = st.players.map((player, seat) => {
-    const p = pos(seat), active = waiting(seat);
-    const node = el("div", {className: `seat p${p}` + (active ? " turn" : "") + (player.online ? "" : " off")});
-    if (p) node.append(el("div", {className: "backs", "aria-hidden": "true"},
-      ...Array.from({length: st.counts[seat]}, () => el("i"))));
-    node.append(el("span", {className: "name"}, player.tag));
-    const notes = [["Você", "", "Sua dupla", ""][p], seat === st.dealer && "dá as cartas", !player.online && "caiu, 60 s para voltar"];
-    node.append(el("small", null, notes.filter(Boolean).join(" · ")));
-    if (active && st.left !== null) {
-      const bar = el("i");
-      bar.style.animationDuration = st.limit + "s";
-      bar.style.animationDelay = (st.left - st.limit) + "s";
-      node.append(el("div", {className: "clock"}, bar));
-    }
-    if (bubble && bubble.seat === seat) node.append(el("div", {className: "bubble"}, bubble.text));
-    return node;
-  });
-  const before = prev ? prev.table.length : 0;
-  const played = st.table.map((entry, i) => card(entry.card, "div", {className:
-    `play p${pos(entry.seat)}` + (i >= before && i === st.table.length - 1 ? " new" : "")
-    + (st.trickSeat === entry.seat ? " best" : "")}));
-  const vira = el("div", {className: "corner vira"}, card(st.vira),
-    el("div", null, "Manilha", el("b", null, st.manilha)));
-  const tricks = el("div", {className: "corner tricks"}, "Vazas", el("div", null,
-    ...[0, 1, 2].map(i => {
-      const t = st.tricks[i];
-      const [cls, mark, label] = t === undefined ? ["", "", "não jogada"] : t === null ? ["tie", "=", "empate"]
-        : t === "us" ? ["us", "N", "nossa"] : ["them", "E", "deles"];
-      return el("i", {className: cls, role: "img", "aria-label": `Vaza ${i + 1}: ${label}`}, mark);
-    })));
-  $("table").replaceChildren(vira, tricks, ...seats, ...played);
-  if (st.phase === "respond") {
-    $("table").append(el("div", {className: "banner call", id: "call"}, el("b", {id: "seconds"}),
-      el("div", null, `${CALL[st.pending]} Vale ${st.pending}.`,
-        el("small", null, st.mustRespond ? "Responda ou sua dupla corre." : "Sem resposta, eles correm."))));
-    tickCall();
-  }
-  if (st.phase === "hand_end") {
-    const r = st.result, who = r.side === "us" ? "Nós" : "Eles";
-    $("table").append(el("div", {className: "banner"},
-      el("b", null, r.side ? `${who} +${r.points}` : "Ninguém pontua"),
-      r.why === "run" ? (r.side === "us" ? "A outra dupla correu." : "Sua dupla correu.")
-        : r.why === "tie" ? "As três vazas empataram." : r.side === "us" ? "Sua dupla levou a mão." : "A outra dupla levou a mão."));
-  }
-}
-function tickCall() {
-  if (!$("call") || endsAt === null) return;
-  const left = Math.max(0, Math.ceil((endsAt - Date.now()) / 1000));
-  $("seconds").textContent = left;
-  $("call").classList.toggle("hurry", left <= 3);
-}
-setInterval(tickCall, 200);
-function renderFoot() {
-  const mine = st.phase === "play" && st.turn === st.seat;
-  const act = (id, text, fn, hot, extra) => el("button", {className: "btn" + (hot ? " hot" : ""), id, onclick: fn, ...extra}, text);
-  const acts = [];
-  let status = "";
-  if (st.mustDecide) {
-    status = "Mão de onze: jogar valendo 3 ou correr e dar 1 ponto?";
-    acts.push(el("div", {className: "mates"}, "Sua dupla tem", ...st.partnerHand.map(c => card(c))),
-      act("yes", "Jogar", () => send({t: "respond", answer: "accept"}), true),
-      act("no", "Correr", () => send({t: "respond", answer: "run"})));
-  } else if (st.mustRespond) {
-    status = `${st.players[st.asker].tag} pediu ${CALL[st.pending].toLowerCase().replace("!", "")}. Aceita valendo ${st.pending}?`;
-    acts.push(act("yes", "Aceitar", () => send({t: "respond", answer: "accept"})),
-      act("no", "Correr", () => send({t: "respond", answer: "run"})));
-    if (st.higher) acts.push(act("up", CALL[st.higher], () => send({t: "respond", answer: "raise"}), true));
-  } else if (mine) {
-    status = st.blind ? "Mão de ferro: escolha uma carta sem ver." : covering ? "Escolha a carta que vai coberta." : "Sua vez.";
-    if (st.canAsk) acts.push(act("ask", CALL[st.higher], () => send({t: "ask"}), true));
-    if (st.canCover) acts.push(act("cover", "Jogar coberta", () => { covering = !covering; update(); }, false, {"aria-pressed": covering}));
-  } else if (st.phase === "respond") status = "Esperando a outra dupla responder…";
-  else if (st.phase === "eleven") status = "Mão de onze: a outra dupla está decidindo.";
-  else if (st.phase === "play") status = st.turn === (st.seat + 2) % 4 ? "Vez da sua dupla." : `Vez de ${st.players[st.turn].tag}.`;
-  else if (st.phase === "trick_end") {
-    const t = st.tricks[st.tricks.length - 1];
-    status = t === null ? "Vaza empatada." : t === "us" ? "A vaza é nossa." : "A vaza é deles.";
-  }
+  table.set({key: st.ply + (st.result || ""), board: st.board, flip: st.side === "r",
+    moves: st.moves, last: st.last, onMove: move => {
+      if (!send({t: "move", path: move.path, ply: st.ply})) { table.path = []; table.locked = false; table.draw(); }
+    }});
+  const foe = st.side === "w" ? "r" : "w";
+  renderStrip("rival", foe, st.rival.tag, !st.myTurn && !st.result);
+  renderStrip("me", st.side, "Você", st.myTurn);
+  const must = st.moves.length && st.moves[0].taken.length;
+  const status = st.result ? "Fim de jogo." : !st.rival.online ? `${st.rival.tag} caiu. Tem @RECONNECT@ s para voltar.`
+    : !st.myTurn ? `Vez de ${st.rival.tag}.`
+    : must ? must > 1 ? `Sua vez: capture ${must} peças. É obrigatório.` : "Sua vez: captura obrigatória."
+    : st.ply < 2 ? `Sua vez. Você joga com as ${st.side === "w" ? "brancas" : "vermelhas"}.` : "Sua vez.";
   if ($("status").textContent !== status) $("status").textContent = status;
-  document.title = mine || st.mustRespond || st.mustDecide ? "Sua vez! · Truco" : "Truco Online";
-  $("acts").replaceChildren(...acts);
-  $("hand").className = "hand" + (mine || st.mustDecide || st.mustRespond ? "" : " dim") + (covering ? " cover" : "");
-  $("hand").replaceChildren(...st.hand.map((code, slot) => code
-    ? card(code, "button", {id: "card" + slot, disabled: !mine, onclick: () => send({t: "play", slot, covered: covering})})
-    : el("div", {className: "card gone"})));
+  document.title = st.myTurn ? "Sua vez! · Damas" : "Damas Online";
+  tickClock();
+  if (st.result) { clearTimeout(overTimer); overTimer = setTimeout(renderOver, st.why === "left" || st.why === "time" ? 0 : 1300); }
 }
+function renderStrip(id, side, name, active) {
+  const foe = side === "w" ? "r" : "w";
+  const eaten = 12 - [...st.board].filter(c => c.toLowerCase() === foe).length;
+  const gone = id === "rival" && !st.rival.online;
+  $(id).className = "strip" + (active ? " turn" : "");
+  $(id).replaceChildren(...[pieceArt(side),
+    el("div", {className: "who" + (gone ? " off" : "")}, el("b", null, name, id === "me" && el("small", null, tag)),
+      el("div", {className: "eaten", role: "img", "aria-label": `Capturou ${eaten}`},
+        ...Array.from({length: Math.min(eaten, 12)}, () => pieceArt(foe)), eaten ? el("span", null, eaten) : "Nenhuma captura")),
+    id === "me" && !st.result && el("button", {className: "quit", id: "quit", onclick: quit}, "Desistir"),
+    active && el("span", {className: "clock", id: "clock"})].filter(Boolean));
+}
+function tickClock() {
+  if (!$("clock") || endsAt === null) return;
+  const left = Math.max(0, Math.ceil((endsAt - Date.now()) / 1000));
+  $("clock").textContent = left;
+  $("clock").classList.toggle("hurry", left <= 10);
+}
+setInterval(tickClock, 200);
+function quit() {
+  if (confirm("Desistir dá a vitória para o adversário. Desistir mesmo?") && send({t: "leave"})) show("menu");
+}
+const WHY = {
+  win: {captured: "Você capturou todas as peças.", blocked: "O adversário ficou sem jogada.",
+    time: "O tempo do adversário acabou.", left: "O adversário saiu da partida."},
+  lose: {captured: "Suas peças acabaram.", blocked: "Você ficou sem jogada.",
+    time: "Seu tempo acabou.", left: "Você saiu da partida."},
+  draw: {repetition: "A mesma posição se repetiu três vezes.", quiet: "Foram 20 lances de cada lado só com damas, sem captura.",
+    ending: "Final sem força para vencer: 5 lances de cada lado sem decisão."},
+};
 function renderOver() {
-  $("over-title").textContent = st.won ? "Vocês ganharam!" : "Vocês perderam";
-  const quitter = st.forfeitSeat;
-  $("over-text").textContent = (quitter !== null ? `${st.players[quitter].tag} abandonou a partida. ` : "")
-    + `Placar final: ${st.score[0]} a ${st.score[1]}.`;
-  $("over").hidden = false; document.title = "Fim de jogo · Truco"; $("again").focus();
+  $("over-title").textContent = {win: "Você ganhou!", lose: "Você perdeu", draw: "Empate"}[st.result];
+  $("over-text").textContent = WHY[st.result][st.why];
+  $("over").hidden = false; document.title = "Fim de jogo · Damas"; $("again").focus();
 }
 
 /* ---- chat ---- */
-function addChat(msg) {
-  if (muted.has(msg.tag)) return;
-  log.push(msg);
-  if (log.length > 200) log.shift();
-  if (!chatOpen || msg.scope !== scope) unread[msg.scope]++;
-  renderChat();
-}
-function setScope(next) { scope = next; if (chatOpen) unread[scope] = 0; renderChat(); }
 function openChat(open) {
   chatOpen = open; $("chat-box").hidden = !open; $("chat-open").hidden = open;
-  if (open) unread[scope] = 0;
+  if (open) unread = 0;
   renderChat();
 }
-function mute(who) {
-  if (who === tag || !confirm(`Silenciar ${who} até o fim da partida?`)) return;
-  muted.add(who); log = log.filter(m => m.tag !== who); renderChat();
+function mute() {
+  if (!confirm("Silenciar o adversário até o fim da partida?")) return;
+  muted = true; log = log.filter(msg => msg.tag === tag); renderChat();
 }
 function renderChat() {
-  for (const s of ["all", "team"]) {
-    $("tab-" + s).setAttribute("aria-selected", s === scope);
-    $("tab-" + s).className = unread[s] ? "has" : "";
-  }
-  const total = unread.all + unread.team;
-  $("unread").hidden = !total; $("unread").textContent = total;
-  $("chat-text").placeholder = scope === "all" ? "Para a mesa toda" : "Só para sua dupla";
-  const partner = st && st.players[(st.seat + 2) % 4], mate = partner && partner.tag;
-  const lines = log.filter(m => m.scope === scope).map(m => el("p", null,
-    el("button", {type: "button", title: m.tag === tag ? "" : "Silenciar", className: m.tag === tag || m.tag === mate ? "mate" : "",
-      onclick: () => mute(m.tag)}, m.tag === tag ? "Você" : m.tag), " " + m.text));
-  if (!lines.length) lines.push(el("p", {className: "empty"}, scope === "all"
-    ? "A mesa toda lê o que você escrever aqui." : partner && partner.bot ? "Sua dupla é um bot e não lê mensagens."
-    : "Só a sua dupla lê o que você escrever aqui."));
+  $("unread").hidden = !unread; $("unread").textContent = unread;
+  $("chat-title").textContent = st ? st.rival.tag : "Chat";
+  const lines = log.map(msg => el("p", null, msg.tag === tag ? el("b", null, "Você")
+    : el("button", {type: "button", title: "Silenciar", onclick: mute}, msg.tag), ": " + msg.text));
+  if (!lines.length) lines.push(el("p", {className: "empty"}, muted ? "Adversário silenciado."
+    : "Só você e seu adversário leem esta conversa."));
   $("log").replaceChildren(...lines); $("log").scrollTop = $("log").scrollHeight;
 }
 
 /* ---- tutorial ---- */
-const QUIZ = [
-  {vira: "7o", cards: ["3e", "Qo", "Ac", "Kp"], win: 1, why: "A vira é 7, então o Q é manilha e passa até do 3."},
-  {vira: "4p", cards: ["2c", "7p", "3o", "Ae"], win: 2, why: "A manilha seria o 5, e ninguém tem. Aí vale a ordem normal: o 3 é a mais forte."},
-  {vira: "Kc", cards: ["Ao", "3c", "2p", "Ap"], win: 3, why: "O A é manilha e saíram dois. O naipe desempata: paus ganha de ouros."},
-];
-let step = 0, viraPick = "7", question = 0, answer = null;
+let step = 0, result = null;
 const para = (...kids) => el("p", null, ...kids);
-const row = (cls, ...kids) => el("div", {className: "row " + cls}, ...kids);
-const labeled = (node, text) => el("figure", null, node, el("figcaption", null, text));
 const LESSONS = [
-  ["Dois contra dois", () => [
-    para("Você joga em dupla com quem está sentado à sua frente. Os dois dos lados são os adversários."),
-    para("Ganha a partida a dupla que fizer 12 pontos primeiro. Os pontos vêm das mãos: cada mão começa valendo 1."),
-    row("", ...["Ao", "Ke", "3c"].map(c => card(c, "div", {}, null))),
-    para("Em cada mão, todo mundo recebe três cartas como essas.")]],
-  ["Melhor de três", () => [
-    para("Na sua vez, você joga uma carta. Quando os quatro jogaram, a mais forte ganha a rodada, que se chama vaza."),
-    row("", labeled(card("5p", "div", {}, null), "Eles"), labeled(card("Jo", "div", {}, null), "Dupla"),
-      labeled(card("2e", "div", {className: "best"}, null), "Eles"), labeled(card("7c", "div", {}, null), "Você")),
-    para("Aqui o 2 ganhou, e a vaza é deles. Quem fizer duas de três vazas leva a mão. Quem ganhou uma vaza começa a próxima.")]],
-  ["A força das cartas", () => [
-    para("A ordem do truco é própria. Da mais fraca para a mais forte:"),
-    row("tight", ...[...RANKS].map((r, i) => card(r + "oecp"[i % 4], "div", {}, null))),
-    para("O 3 é a mais forte e o 4 é a mais fraca. O 8, o 9 e o 10 não entram no baralho. Nessa ordem, o naipe não importa.")]],
-  ["A manilha", () => [
-    para("Depois de dar as cartas, uma é virada na mesa: a vira. A carta seguinte na ordem é a manilha, e ganha de todas. Toque para trocar a vira:"),
-    row("tight", ...[...RANKS].map(r => card(r + "p", "button", {id: "vira-" + r, className: r === viraPick ? "pick" : "",
-      "aria-pressed": r === viraPick, onclick: () => { viraPick = r; renderLesson(); }}, null))),
-    para(`Virou ${viraPick}, a manilha é ${manilhaOf(viraPick)}. Entre manilhas o naipe decide, da mais fraca para a mais forte:`),
-    row("tight", ...[..."oecp"].map(s => labeled(card(manilhaOf(viraPick) + s, "div", {}, manilhaOf(viraPick)), SUIT[s])))]],
-  ["Quem ganha a vaza?", () => {
-    const q = QUIZ[question], done = answer !== null;
-    return [
-      para(`Pergunta ${question + 1} de ${QUIZ.length}. A vira está em cima. Toque na carta que ganha:`),
-      row("", labeled(card(q.vira, "div", {}, null), "Vira")),
-      row("", ...q.cards.map((c, i) => card(c, "button", {id: "quiz-" + i, disabled: done,
-        className: done ? (i === q.win ? "right" : "wrong") : "", onclick: () => { answer = i; renderLesson(); }}, null))),
-      el("p", {id: "answer", role: "status"}, done ? (answer === q.win ? "Isso! " : "Não foi essa. ") + q.why : ""),
-      done && question < QUIZ.length - 1 && el("button", {className: "btn hot", id: "quiz-next",
-        onclick: () => { question++; answer = null; renderLesson(); }}, "Próxima pergunta")];
-  }],
-  ["Truco!", () => [
-    para("Na sua vez, antes de jogar a carta, você pode pedir truco para a mão valer mais. Dá para blefar."),
-    el("ul", {className: "ladder"}, ...[["1", "Normal"], ["3", "Truco"], ["6", "Seis"], ["9", "Nove"], ["12", "Doze"]]
-      .map(([n, name]) => el("li", null, el("b", null, n), name))),
-    para("A outra dupla tem 10 segundos para responder. Aceitar: a mão passa a valer mais. Correr: vocês levam o que ela valia antes do pedido. Aumentar: eles devolvem com seis, e a decisão volta para vocês."),
-    para("Se o tempo acabar, a dupla corre.")]],
-  ["Casos especiais", () => [
-    para("Empate: se a vaza empata, leva a mão quem ganhou a primeira. Se a primeira empatou, leva quem ganhar a próxima. Três empates: ninguém pontua."),
-    para("Carta coberta: da segunda vaza em diante, você pode jogar uma carta virada. Ela não ganha de nada, mas esconde o que você tinha."),
-    para("Mão de onze: com 11 pontos, você vê as cartas da sua dupla e vocês decidem se jogam valendo 3 ou se correm e dão 1 ponto. Não se pede truco."),
-    para("Mão de ferro: com 11 a 11, todos jogam sem ver as próprias cartas. Quem levar a mão ganha a partida.")]],
+  {title: "Como se anda", board: "walk", text: [
+    "Só se joga nas casas escuras. Você tem 12 pedras e anda uma casa por vez, na diagonal e sempre para a frente.",
+    "As brancas começam. Toque numa pedra marcada e depois na casa de destino."],
+    done: "Isso! Agora seria a vez do adversário."},
+  {title: "Capturar", board: "take", text: [
+    "Se há uma peça do adversário ao lado e a casa atrás dela está livre, você pula por cima e a captura.",
+    "Capturar é obrigatório. Por isso só uma pedra pode jogar aqui: capture!"],
+    done: "Boa! A pedra também pode capturar para trás."},
+  {title: "Uma atrás da outra", board: "most", text: [
+    "Se depois de capturar dá para capturar de novo, você continua na mesma jogada.",
+    "Havendo opções, vale a que captura mais peças. Capture as duas, tocando em cada casa por onde a pedra passa ou direto no final."],
+    done: "Duas de uma vez!"},
+  {title: "Virar dama", board: "crown", text: [
+    "A pedra que termina a jogada na última linha vira dama e ganha uma coroa.",
+    "Leve a pedra da frente até o fim."],
+    done: "Coroada! Se a pedra só passa pela última linha no meio de uma captura, ela não vira dama."},
+  {title: "A dama voa", board: "fly", text: [
+    "A dama anda quantas casas quiser na diagonal, para a frente e para trás.",
+    "Ela também captura de longe e escolhe em qual casa livre atrás da peça vai parar, desde que siga a captura maior. Capture com a dama."],
+    done: "É a peça mais forte do jogo."},
+  {title: "Fim da partida", text: [
+    "Ganha quem capturar todas as peças do adversário ou deixar ele sem jogada.",
+    "Você tem @TURN@ segundos por jogada. Se o tempo acabar, perde a partida.",
+    "Empata se a mesma posição se repetir três vezes, ou depois de 20 lances de cada lado só com damas e sem captura. Finais de poucas damas empatam em 5 lances de cada lado.",
+    "Pronto! Que tal uma partida com o bot?"]},
 ];
-function manilhaOf(rank) { return RANKS[(RANKS.indexOf(rank) + 1) % RANKS.length]; }
-function openTutorial() { step = 0; question = 0; answer = null; show("tutorial"); goTo(0); }
+const practice = new BoardView(el("div", {className: "board"}), "aula-");
 function goTo(next) {
-  step = next; renderLesson(); $("tutorial").scrollTop = 0; $("lesson-title").focus();
+  step = next; result = null; practice.key = null; renderLesson();
+  $("tutorial").scrollTop = 0; $("lesson-title").focus();
 }
 function renderLesson() {
-  const [title, content] = LESSONS[step], last = step === LESSONS.length - 1;
-  const focused = document.activeElement && document.activeElement.id;
+  const lesson = LESSONS[step], last = step === LESSONS.length - 1;
   $("steps").setAttribute("aria-label", `Parte ${step + 1} de ${LESSONS.length}`);
   $("steps").replaceChildren(...LESSONS.map((_, i) => el("i", {className: "step" + (i <= step ? " on" : "")})));
-  $("lesson").replaceChildren(el("h2", {id: "lesson-title", tabIndex: -1}, title), ...content().filter(Boolean));
   const button = (id, text, fn, hot) => el("button", {className: "btn" + (hot ? " hot" : ""), id, onclick: fn}, text);
+  $("lesson").className = "lesson" + (lesson.board ? "" : " text");
+  $("lesson").replaceChildren(...(lesson.board ? [practice.root] : []), el("div", null,
+    el("h2", {id: "lesson-title", tabIndex: -1}, lesson.title), ...lesson.text.map(text => para(text))),
+    el("div", {className: "feedback"}, el("p", {className: "done", role: "status"}, result ? lesson.done : ""),
+      result && button("retry", "Tentar de novo", () => goTo(step))));
+  if (lesson.board) {
+    const {board, moves} = LESSON_BOARDS[lesson.board];
+    practice.set(result ? {key: "fim", board: result.after, last: result}
+      : {key: "inicio", board, moves, onMove: move => { result = move; renderLesson(); $("next").focus(); }});
+  }
   $("nav").replaceChildren(
-    last ? button("train", "Treinar com bots", () => start("bots"), true) : button("next", "Continuar", () => goTo(step + 1), step !== 4 || (question === QUIZ.length - 1 && answer !== null)),
-    ...(step ? [button("back", "Voltar", () => goTo(step - 1))] : []), button("leave", "Sair do tutorial", () => show("menu")));
-  if (focused && $(focused)) $(focused).focus();
+    last ? button("train", "Jogar com bot", () => start("bot"), true)
+      : button("next", "Continuar", () => goTo(step + 1), !!result),
+    ...(step ? [button("back", "Voltar", () => goTo(step - 1))] : []),
+    button("leave", "Sair do tutorial", () => show("menu")));
 }
 
-$("hero").append(...["Ko", "Qp", "Jc", "3e"].map(c => card(c, "div", {}, null)));
-$("learn").onclick = openTutorial;
+$("hero").append(...["w", "r", "W", "R", "w", "r"].map(pieceArt));
+$("learn").onclick = () => { show("tutorial"); goTo(0); };
 $("join").onclick = () => start("join");
-$("join-bots").onclick = $("queue-bots").onclick = () => start("bots");
+$("join-bot").onclick = $("queue-bot").onclick = () => start("bot");
 $("cancel").onclick = () => { send({t: "leave"}); show("menu"); };
 $("again").onclick = () => start(mode);
 $("to-menu").onclick = () => show("menu");
-$("tab-all").onclick = () => setScope("all");
-$("tab-team").onclick = () => setScope("team");
 $("chat-open").onclick = () => { openChat(true); $("chat-text").focus(); };
 $("chat-close").onclick = () => { openChat(false); $("chat-open").focus(); };
 $("chat-text").oninput = () => $("count").textContent = 250 - $("chat-text").value.length;
 $("chat-form").onsubmit = event => {
   event.preventDefault();
   const text = $("chat-text").value.trim();
-  if (text && send({t: "chat", scope, text})) { $("chat-text").value = ""; $("count").textContent = 250; }
+  if (text && send({t: "chat", text})) { $("chat-text").value = ""; $("count").textContent = 250; }
 };
 connect();
 """
+
+
+def lesson_boards():
+    """Posições do tutorial. As jogadas saem das regras, não são escritas à mão."""
+    def square(name):
+        return (8 - int(name[1])) * 8 + "abcdefgh".index(name[0])
+
+    out = {}
+    for key, white, red in [
+        ("walk", "a1 c1 e1 g1 b2 d2 f2 h2 a3 c3 e3 g3", "b8 d8 f8 h8 a7 c7 e7 g7 b6 d6 f6 h6"),
+        ("take", "e3 a3 h2", "d4 b8 g7"),
+        ("most", "e3 g3", "d4 d6 h4 h8"),
+        ("crown", "c7 a1", "h8 h6"),
+        ("fly", "Ka1 h2", "d4 g5 b8"),
+    ]:
+        board = [0] * 64
+        for names, side in ((white, WHITE), (red, RED)):
+            for name in names.split():
+                board[square(name[-2:])] = side * (2 if name[0] == "K" else 1)
+        out[key] = {"board": board_text(board), "moves": [
+            {"path": move[0], "taken": move[1], "after": board_text(apply_move(board, move))}
+            for move in legal_moves(board, WHITE)]}
+    return out
 
 
 def _csp_hash(text):
@@ -1806,10 +1573,16 @@ gX6JX/tlN8L+n8jAg5bsXdmxLkHf3NPSll/9SatDsjr3BydR9dJOggp5jRW9+HEs/fkkrKUn8sNt9AcA
 """
 CSS = CSS.replace("@FONT@", FONT.replace("\n", "")).replace("@TILE@", TILE)
 
+PAGE_VALUES = {"@LESSONS@": json.dumps(lesson_boards(), separators=(",", ":")),
+               "@BOT_WAIT@": str(BOT_WAIT), "@TURN@": str(TURN_SECONDS),
+               "@RECONNECT@": str(RECONNECT_SECONDS)}
+for key, value in PAGE_VALUES.items():
+    JS = JS.replace(key, value)
+
 PAGE = (
     '<!doctype html><html lang="pt-BR"><head><meta charset="utf-8">'
     '<meta name="viewport" content="width=device-width, initial-scale=1">'
-    '<title>Truco Online</title><link rel="icon" href="data:,">'
+    '<title>Damas Online</title><link rel="icon" href="data:,">'
     f"<style>{CSS}</style></head><body>{BODY}<script>{JS}</script></body></html>"
 )
 PAGE_HEADERS = {
@@ -1832,145 +1605,105 @@ def selftest():
         if not condition:
             raise SystemExit(f"FALHOU: {name}")
 
-    def refuses(action, *args):
-        try:
-            action(*args)
-        except RuleError:
-            return True
-        return False
+    def square(name):
+        return (8 - int(name[1])) * 8 + "abcdefgh".index(name[0])
 
-    def fresh(score=(0, 0)):
+    def setup(white, red):
+        board = [0] * 64
+        for names, side in ((white, WHITE), (red, RED)):
+            for name in names.split():
+                board[square(name[-2:])] = side * (2 if name[0] == "K" else 1)
+        return board
+
+    def paths(board, side=WHITE):
+        return {"-".join("abcdefgh"[s % 8] + str(8 - s // 8) for s in path)
+                for path, _ in legal_moves(board, side)}
+
+    def game_at(board, turn=WHITE):
         game = Game()
-        game.score = list(score)
-        game.deal()
+        game.board, game.turn = board, turn
+        game.moves = legal_moves(board, turn)
         return game
 
-    # cartas
-    check(manilha_for("7o") == "Q", "7 vira Q")
-    check(manilha_for("3o") == "4", "3 vira 4")
-    order = ["4o", "3p", "5o", "5e", "5c", "5p"]
-    powers = [strength(card, "5") for card in order]
-    check(powers == sorted(powers) and len(set(powers)) == 6, "ordem das manilhas")
-    check(trick_winner([(0, "3o"), (1, "2p"), (2, "3e"), (3, "Ao")], "5") == 0,
-          "empate entre parceiros não empata a vaza")
-    check(trick_winner([(0, "3o"), (1, "3p"), (2, "4e"), (3, "Ao")], "5") is None,
-          "empate entre duplas")
-    check(trick_winner([(0, None), (1, None), (2, None), (3, "4o")], "5") == 3,
-          "coberta perde de todas")
+    def play(game, text):
+        game.play(game.turn, [square(name) for name in text.split("-")])
 
-    # vazas
-    for tricks, expected in [
-        ([0], (False, None)), ([None], (False, None)), ([0, 1], (False, None)),
-        ([None, None], (False, None)), ([1, 1], (True, 1)), ([0, None], (True, 0)),
-        ([None, 1], (True, 1)), ([0, 1, 1], (True, 1)), ([0, 1, None], (True, 0)),
-        ([None, None, 1], (True, 1)), ([None, None, None], (True, None)),
-    ]:
-        check(hand_winner(tricks) == expected, f"vazas {tricks}")
+    # contagem de lances a partir do início; as regras foram conferidas com a pydraughts
+    def perft(board, side, depth):
+        moves = distinct(legal_moves(board, side))
+        if depth == 1:
+            return len(moves)
+        return sum(perft(apply_move(board, move), -side, depth - 1) for move in moves)
 
-    # truco
-    game = fresh()
-    a = game.turn
-    b = (a + 1) % 4
-    check(refuses(game.ask, b), "truco fora da vez")
-    check(refuses(game.play, a, 0, True), "coberta na primeira vaza")
-    check(refuses(game.play, a, 3) and refuses(game.play, a, True)
-          and refuses(game.play, a, "0"), "posição inválida")
-    game.ask(a)
-    check(refuses(game.play, a, 0), "jogar com truco pendente")
-    check(refuses(game.respond, a, "accept"), "aceitar o próprio truco")
-    game.respond(b, "raise")
-    check(game.stake == 3 and game.pending == 6, "seis em cima do truco")
-    game.respond(a, "accept")
-    check(game.stake == 6 and game.can_ask(a), "quem aceitou pode aumentar")
-    game.play(a, 0)
-    check(not game.can_ask(b), "quem aumentou por último não aumenta de novo")
+    for depth, total in enumerate([7, 49, 302, 1469, 7473, 37628], 1):
+        check(perft(start_board(), WHITE, depth) == total, f"contagem com {depth} lances")
 
-    game = fresh()
-    a = game.turn
-    game.ask(a)
-    game.respond((a + 1) % 4, "run")
-    check(game.score[a % 2] == 1 and game.phase == "hand_end", "correr do truco dá 1")
+    # capturas
+    check(paths(setup("e3 a3", "d4")) == {"e3-c5"}, "captura é obrigatória")
+    check(paths(setup("e5", "d4")) == {"e5-c3"}, "pedra captura para trás")
+    check(paths(setup("e3 g3", "d4 d6 h4")) == {"e3-c5-e7"}, "captura pela maioria")
+    check(paths(setup("Ka1", "d4 h8")) == {"a1-e5", "a1-f6", "a1-g7"}, "dama voa")
+    check(paths(setup("Ka1", "d4 e5")) == {"a1-b2", "a1-c3"}, "duas peças juntas bloqueiam")
+    check(paths(setup("c1", "d2 f4")) == {"c1-e3-g5"}, "captura em cadeia")
+    # passa pela última linha no meio da captura: continua pedra
+    board = setup("b6", "c7 e7")
+    move = legal_moves(board, WHITE)[0]
+    check(len(move[1]) == 2 and apply_move(board, move)[square("f6")] == 1,
+          "pedra que só passa pela última linha não vira dama")
+    check(apply_move(setup("c7", ""), ((square("c7"), square("b8")), ()))[square("b8")] == 2,
+          "vira dama ao parar na última linha")
+    # a peça comida só sai no fim e não pode ser pulada duas vezes
+    for path, taken in legal_moves(setup("Kd2", "c3 c5 e5 f4 g7"), WHITE):
+        check(len(taken) == len(set(taken)), "não pula a mesma peça duas vezes")
 
-    game = fresh()
-    a = game.turn
-    b = (a + 1) % 4
-    for seat, answer in [(b, "raise"), (a, "raise"), (b, "raise")]:
-        if game.phase == "play":
-            game.ask(a)
-        game.respond(seat, answer)
-    check(game.pending == 12 and refuses(game.respond, a, "raise"), "doze é o teto")
-    game.respond(a, "run")
-    check(game.score[b % 2] == 9, "correr do doze dá 9")
+    # fim de jogo
+    game = game_at(setup("e3", "d4"))
+    play(game, "e3-c5")
+    check((game.winner, game.why) == (WHITE, "captured"), "vitória por captura")
+    game = game_at(setup("b4 g1", "a5"))
+    play(game, "g1-h2")
+    check(game.winner is None, "vermelha pode capturar")
+    game = game_at(setup("b2 c1 h2", "a3"))
+    play(game, "h2-g3")
+    check((game.winner, game.why) == (WHITE, "blocked"), "vitória por bloqueio")
+    def shuffle_kings(white, forget):
+        """Vai e volta com uma dama de cada lado até o jogo acabar."""
+        game = game_at(setup(white, "Kb8"))
+        while game.winner is None:
+            play(game, ["a1-b2", "b8-a7", "b2-a1", "a7-b8"][game.ply % 4])
+            if forget:
+                game.seen.clear()
+        return game.winner, game.why, game.ply
 
-    # mão de onze e mão de ferro
-    game = fresh((11, 4))
-    check(game.phase == "eleven" and game.view(0)["partnerHand"] == game.hands[2],
-          "mão de onze mostra as cartas do parceiro")
-    check(game.view(1)["partnerHand"] is None and refuses(game.respond, 1, "accept"),
-          "só a dupla com onze decide")
-    game.respond(2, "accept")
-    check(game.stake == 3 and not game.can_ask(game.turn), "mão de onze vale 3, sem truco")
-    game = fresh((11, 4))
-    game.respond(0, "run")
-    check(game.score == [11, 5], "correr da mão de onze dá 1")
-    game = fresh((11, 11))
-    check(game.phase == "play" and game.view(0)["hand"] == ["back"] * 3,
-          "mão de ferro esconde as próprias cartas")
+    check(shuffle_kings("Ka1 Kc1 Ke1", False) == (0, "repetition", 9), "empate por repetição")
+    check(shuffle_kings("Ka1", True) == (0, "ending", 11), "empate em final curto")
+    check(shuffle_kings("Ka1 Kc1 Ke1", True) == (0, "quiet", 40), "empate por 20 lances de dama")
+    for bad in (None, 3, [], [1], ["a"], [[1]], {"a": 1}, [square("a3"), square("a4")]):
+        try:
+            Game().play(WHITE, bad)
+        except RuleError:
+            continue
+        check(False, f"recusa jogada inválida {bad}")
 
-    # partidas aleatórias: terminam e não vazam cartas
-    for _ in range(2000):
+    # partidas aleatórias sempre terminam
+    for _ in range(150):
         game = Game()
-        for _ in range(5000):
-            if game.phase == "over":
-                break
-            for seat in range(4):
-                visible = {game.vira} | {c for _, c in game.table if c}
-                if not game.blind:
-                    visible |= {c for c in game.hands[seat] if c}
-                if game.must_decide_eleven(seat):
-                    visible |= set(game.hands[(seat + 2) % 4])
-                seen = set(re.findall(r'"([4567QJKA23][oecp])"',
-                                      json.dumps(game.view(seat))))
-                check(seen <= visible, "visão não revela carta alheia")
-            if game.phase in ("trick_end", "hand_end"):
-                game.advance()
-            elif game.phase == "play":
-                seat = game.turn
-                if game.can_ask(seat) and rng.random() < .15:
-                    game.ask(seat)
-                elif rng.random() < .1:
-                    game.timeout()
-                else:
-                    slot = rng.choice([s for s in range(3) if game.hands[seat][s]])
-                    game.play(seat, slot, game.can_cover(seat) and rng.random() < .2)
-            else:
-                seat = next(s for s in range(4)
-                            if game.must_respond(s) or game.must_decide_eleven(s))
-                can_raise = game.phase == "respond" and game.next_stake(game.pending)
-                game.respond(seat, rng.choice(
-                    ["accept", "run"] + (["raise"] if can_raise else [])))
-        check(game.phase == "over" and max(game.score) == GOAL and min(game.score) < GOAL,
-              "partida termina em 12")
+        while game.winner is None:
+            check(game.ply < 2000, "partida termina")
+            game.play(game.turn, list(rng.choice(game.moves)[0]))
 
-    # bots: só fazem jogadas válidas e ganham de quem joga ao acaso
-    def random_move(view):
-        if view["mustRespond"] or view["mustDecide"]:
-            return "respond", rng.choice(["accept", "run"])
-        return "play", rng.choice([s for s in range(3) if view["hand"][s]]), False
-
+    # o bot ganha de quem joga ao acaso
     wins = 0
-    for _ in range(300):
-        game = Game()
-        while game.phase != "over":
-            if game.phase in ("trick_end", "hand_end"):
-                game.advance()
-                continue
-            seat = game.turn if game.phase == "play" else next(
-                s for s in range(4) if game.must_respond(s) or game.must_decide_eleven(s))
-            action, *args = (random_move if seat % 2 else bot_move)(game.view(seat))
-            getattr(game, action)(seat, *args)
-        wins += game.winner == 0
-    check(wins > 200, f"bots ganham do acaso ({wins} de 300)")
+    for number in range(8):
+        game, side = Game(), rng.choice((WHITE, RED))
+        while game.winner is None:
+            if game.turn == side:
+                path = choose_move(game.board, side, set(game.seen), depth=2, budget=5)
+            else:
+                path = list(rng.choice(game.moves)[0])
+            game.play(game.turn, path)
+        wins += game.winner == side
+    check(wins >= 7, f"bot ganha do acaso ({wins} de 8)")
     print("Tudo certo.")
 
 
